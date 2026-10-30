@@ -1,0 +1,147 @@
+import { describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { NotebookStore, removeSessionDir, renderNotebookMarkdown } from "../src/server/store.ts";
+import type { Cell, Notebook } from "../src/shared/types.ts";
+import { newId } from "../src/shared/types.ts";
+
+async function tmp(): Promise<string> {
+	return mkdtemp(path.join(tmpdir(), "kyoshi-store-"));
+}
+
+function cell(base: Partial<Cell> & { kind: Cell["kind"] }): Cell {
+	return {
+		id: newId("c_"),
+		createdAt: new Date().toISOString(),
+		turnId: newId("t_"),
+		...base,
+	} as Cell;
+}
+
+function sampleNotebook(): Notebook {
+	const now = new Date().toISOString();
+	const prompt = cell({ kind: "prompt", text: "Teach me Bayes" });
+	const mcq = cell({
+		kind: "question",
+		question: {
+			type: "mcq",
+			prompt: "Which is $P(A\\mid B)$?",
+			options: [
+				{ text: "P(B|A)P(A)/P(B)", correct: true },
+				{ text: "P(A|B)P(B)/P(A)", correct: false },
+			],
+			explanation: "Bayes swaps the conditioning.",
+		},
+		response: { type: "mcq", selected: [0], correct: true, at: now },
+	});
+	const short = cell({
+		kind: "question",
+		question: {
+			type: "short",
+			prompt: "Compute 1/2 as a decimal",
+			answers: ["0.5", "1/2"],
+			explanation: "Half.",
+		},
+	});
+	const free = cell({
+		kind: "question",
+		question: {
+			type: "free",
+			prompt: "Explain the denominator",
+			rubric: "Mentions normalisation",
+			modelAnswer: "It normalises by $P(B)$.",
+		},
+	});
+	const thread = cell({ kind: "content", markdown: "Because evidence updates beliefs.", parentId: prompt.id });
+	return {
+		id: newId("nb_"),
+		title: "Bayes",
+		createdAt: now,
+		updatedAt: now,
+		version: 1,
+		cells: [prompt, cell({ kind: "content", markdown: "## Bayes\n$$P(A\\mid B)=\\frac{P(B\\mid A)P(A)}{P(B)}$$" }), mcq, short, free, thread],
+		turns: {},
+	};
+}
+
+describe("renderNotebookMarkdown", () => {
+	test("contains all required export shapes", () => {
+		const md = renderNotebookMarkdown(sampleNotebook());
+		expect(md).toContain("title: Bayes");
+		expect(md).toContain("## Q1");
+		expect(md).toContain("- [x] P(B|A)P(A)/P(B)");
+		expect(md).toContain("- [ ] P(A|B)P(B)/P(A)");
+		expect(md).toContain("> [!explanation]");
+		expect(md).toContain("answer: 0.5, 1/2");
+		expect(md).toContain("> [!example]- Model answer");
+		expect(md).toContain("> [!note] Your answer");
+		expect(md).toContain("> [!quote]- Thread");
+		expect(md).toContain("> Because evidence updates beliefs.");
+	});
+});
+
+describe("NotebookStore", () => {
+	test("save/load round-trip writes json and md", async () => {
+		const dir = await tmp();
+		try {
+			const store = new NotebookStore(dir);
+			const nb = sampleNotebook();
+			await store.saveNotebook(nb);
+			const json = await readFile(path.join(dir, "notebooks", `${nb.id}.json`), "utf8");
+			expect(JSON.parse(json)).toEqual(nb);
+			expect(await readdir(path.join(dir, "notebooks"))).toContain(`${nb.id}.md`);
+			expect(await store.loadNotebook(nb.id)).toEqual(nb);
+			expect(await store.loadNotebook("nb_missing")).toBeNull();
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("listNotebooks skips malformed files without deleting, sorts by updatedAt", async () => {
+		const dir = await tmp();
+		try {
+			const notebooks = path.join(dir, "notebooks");
+			await mkdir(notebooks, { recursive: true });
+			const store = new NotebookStore(dir);
+			const a = await store.createNotebook();
+			const b = await store.createNotebook();
+			// Force a strictly older timestamp for a instead of sleeping.
+			const aFile = path.join(notebooks, `${a.id}.json`);
+			const aData = JSON.parse(await readFile(aFile, "utf8")) as Notebook;
+			aData.updatedAt = "2000-01-01T00:00:00.000Z";
+			await writeFile(aFile, JSON.stringify(aData, null, 2) + "\n");
+			await writeFile(path.join(notebooks, "nb_broken.json"), "{nope");
+
+			const metas = await store.listNotebooks();
+			expect(metas.map((m) => m.id)).toEqual([b.id, a.id]);
+			// malformed file survives
+			await expect(readFile(path.join(notebooks, "nb_broken.json"), "utf8")).resolves.toBe("{nope");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("deleteNotebook and removeSessionDir clean up", async () => {
+		const dir = await tmp();
+		try {
+			const store = new NotebookStore(dir);
+			const nb = await store.createNotebook();
+			const sessionDir = path.join(dir, "sessions", nb.id, "sub");
+			await mkdir(sessionDir, { recursive: true });
+			await removeSessionDir(dir, nb.id);
+			await store.deleteNotebook(nb.id);
+			const names = await readdir(path.join(dir, "notebooks"));
+			expect(names).toEqual([]);
+			let err: NodeJS.ErrnoException | null = null;
+			try {
+				await readdir(path.join(dir, "sessions", nb.id));
+			} catch (e) {
+				err = e as NodeJS.ErrnoException;
+			}
+			expect(err?.code).toBe("ENOENT");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+});

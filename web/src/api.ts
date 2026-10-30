@@ -1,0 +1,89 @@
+/** Typed fetch helpers for the plan step 9 routes. All same-origin under
+ * /api; non-2xx responses throw { status, error } parsed from { error }. */
+import type { Cell, Notebook, NotebookMeta } from "@shared/types";
+
+export interface WorkspaceInfo {
+	root: string;
+	name: string;
+	notebooks: NotebookMeta[];
+}
+
+export interface SourceFile {
+	path: string;
+	size: number;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+	const res = await fetch(path, {
+		headers: init?.body ? { "Content-Type": "application/json" } : undefined,
+		...init,
+	});
+	if (!res.ok) {
+		let error = res.statusText;
+		try {
+			const body = await res.json();
+			if (body && typeof body.error === "string") error = body.error;
+		} catch {
+			// keep statusText
+		}
+		throw { status: res.status, error };
+	}
+	if (res.status === 204) return undefined as T;
+	return (await res.json()) as T;
+}
+
+export function listWorkspace(): Promise<WorkspaceInfo> {
+	return request<WorkspaceInfo>("/api/workspace");
+}
+
+export function createNotebook(): Promise<Notebook> {
+	return request<Notebook>("/api/notebooks", { method: "POST" });
+}
+
+export function getNotebook(id: string): Promise<Notebook> {
+	return request<Notebook>(`/api/notebooks/${id}`);
+}
+
+export function patchNotebook(id: string, title: string): Promise<NotebookMeta> {
+	return request<NotebookMeta>(`/api/notebooks/${id}`, {
+		method: "PATCH",
+		body: JSON.stringify({ title }),
+	});
+}
+
+export function deleteNotebook(id: string): Promise<void> {
+	return request<void>(`/api/notebooks/${id}`, { method: "DELETE" });
+}
+
+export function postPrompt(
+	id: string,
+	body: { text: string; parentId?: string; quote?: { cellId: string; text: string } },
+): Promise<{ turnId: string }> {
+	return request<{ turnId: string }>(`/api/notebooks/${id}/prompt`, {
+		method: "POST",
+		body: JSON.stringify(body),
+	});
+}
+
+export function postAbort(id: string): Promise<void> {
+	return request<void>(`/api/notebooks/${id}/abort`, { method: "POST" });
+}
+
+export function postResponse(
+	nbId: string,
+	cellId: string,
+	response: { type: "mcq"; selected: number[] } | { type: "short"; input: string } | { type: "free"; text: string },
+): Promise<Cell> {
+	return request<Cell>(`/api/notebooks/${nbId}/cells/${cellId}/response`, {
+		method: "POST",
+		body: JSON.stringify(response),
+	});
+}
+
+export function listSources(): Promise<{ files: SourceFile[]; truncated: boolean }> {
+	return request("/api/sources");
+}
+
+export function sourceRawUrl(path: string): string {
+	return `/api/sources/raw?path=${encodeURIComponent(path)}`;
+}
