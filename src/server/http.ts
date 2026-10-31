@@ -1,11 +1,54 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import type { Notebook, ServerEvent } from "../shared/types.ts";
-import { NotebookStore, removeSessionDir } from "./store.ts";
+import type { AgentDefaults, Notebook, ServerEvent, TeachingMode } from "../shared/types.ts";
+import { NotebookStore, normalizeNotebook, removeSessionDir } from "./store.ts";
 import { listSources, openSource } from "./sources.ts";
-import { TurnError, TurnRunner } from "./turns.ts";
+import { TurnError, TurnRunner, type AgentPatch } from "./turns.ts";
+import { writeAgentDefaults } from "./workspace.ts";
 
 const WEB_ROOT = new URL("../../dist/web", import.meta.url).pathname;
+
+const SOURCE_ASSET_TYPES: Record<string, string> = {
+	".css": "text/css; charset=utf-8",
+	".png": "image/png",
+	".apng": "image/apng",
+	".jpg": "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif": "image/gif",
+	".webp": "image/webp",
+	".avif": "image/avif",
+	".ico": "image/x-icon",
+	".bmp": "image/bmp",
+	".svg": "image/svg+xml",
+	".woff": "font/woff",
+	".woff2": "font/woff2",
+	".ttf": "font/ttf",
+	".otf": "font/otf",
+	".eot": "application/vnd.ms-fontobject",
+};
+
+function sourceResponse(file: Blob, sourcePath: string, asset = false): Response {
+	const extension = path.extname(sourcePath).toLowerCase();
+	const assetType = SOURCE_ASSET_TYPES[extension];
+	const headers: Record<string, string> = {
+		"x-content-type-options": "nosniff",
+		"referrer-policy": "no-referrer",
+		// Workspace files are never trusted application documents, even when
+		// opened directly instead of through the preview's opaque iframe.
+		"content-security-policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+	};
+	if (asset && assetType) headers["content-type"] = assetType;
+	if ([".html", ".htm", ".xhtml"].includes(extension)) {
+		headers["content-type"] = "text/plain; charset=utf-8";
+		headers["content-disposition"] = "attachment";
+	}
+	// The sandbox deliberately has an opaque origin. Fonts require CORS,
+	// unlike ordinary stylesheet/image subresources; no API receives it.
+	if (asset && (assetType?.startsWith("font/") || extension === ".eot")) {
+		headers["access-control-allow-origin"] = "*";
+	}
+	return new Response(file, { headers });
+}
 
 function json(data: unknown, status = 200, headers?: Record<string, string>): Response {
 	return new Response(JSON.stringify(data), {
@@ -58,18 +101,21 @@ export interface KyoshiServer {
 export async function startServer(opts: StartServerOptions): Promise<KyoshiServer> {
 	const store = new NotebookStore(opts.kyoshiDir);
 	const runners = new Map<string, TurnRunner>();
+	// Shared by reference with every runner, so a saved default applies to the next spawn.
+	const defaults: AgentDefaults = { model: opts.config.model, thinking: opts.config.thinking };
 
 	const runner = (id: string): TurnRunner => {
 		let r = runners.get(id);
 		if (!r) {
 			let notebook: Notebook;
 			try {
-				notebook = JSON.parse(readFileSync(path.join(opts.kyoshiDir, "notebooks", `${id}.json`), "utf8")) as Notebook;
+				notebook = normalizeNotebook(JSON.parse(readFileSync(path.join(opts.kyoshiDir, "notebooks", `${id}.json`), "utf8")) as Notebook);
 			} catch {
 				const now = new Date().toISOString();
 				notebook = {
 					id,
 					title: "Untitled notebook",
+					teachingMode: "standard",
 					createdAt: now,
 					updatedAt: now,
 					version: 1,
@@ -82,8 +128,7 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 				root: opts.root,
 				kyoshiDir: opts.kyoshiDir,
 				ompBin: opts.ompBin,
-				model: opts.config.model,
-				thinking: opts.config.thinking,
+				defaults,
 				store,
 				notebook,
 			});
@@ -118,12 +163,11 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 				}
 				if (req.method === "PATCH") {
 					if (!(await store.loadNotebook(id))) return errorResponse("not found", 404);
-					const body = (await readJson(req)) as { title?: unknown } | null;
-					const title = body?.title;
-					if (typeof title !== "string" || title.length < 1 || title.length > 120) {
-						return errorResponse("title must be 1-120 characters", 400);
+					const body = await readJson(req);
+					if (!body || typeof body !== "object" || Array.isArray(body)) {
+						return errorResponse("bad request", 400);
 					}
-					return json(await runner(id).setTitle(title));
+					return json(await runner(id).updateMetadata(body as { title?: string; teachingMode?: TeachingMode }));
 				}
 				if (req.method === "DELETE") {
 					if (!(await store.loadNotebook(id))) return errorResponse("not found", 404);
@@ -167,6 +211,32 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 					throw err;
 				}
 			}
+			if (segs[3] === "agent" && (segs.length === 4 || segs.length === 5)) {
+				if (!(await store.loadNotebook(id))) return errorResponse("not found", 404);
+				const r = runner(id);
+				if (segs.length === 4 && req.method === "GET") return json(await r.agentStatus());
+				if (segs.length === 4 && req.method === "PATCH") {
+					const body = await readJson(req);
+					if (!body || typeof body !== "object" || Array.isArray(body)) return errorResponse("bad request", 400);
+					return json(await r.updateAgent(body as AgentPatch));
+				}
+				if (segs.length === 5 && segs[4] === "models" && req.method === "GET") {
+					return json({ models: await r.listModels() });
+				}
+				if (segs.length === 5 && segs[4] === "default" && req.method === "POST") {
+					// Promote this notebook's live model and effort to the workspace default.
+					const live = await r.agentStatus();
+					const next: AgentDefaults = {
+						model: live.model ? `${live.model.provider}/${live.model.id}` : null,
+						thinking: live.thinking ?? "off",
+					};
+					await writeAgentDefaults(opts.kyoshiDir, next);
+					defaults.model = next.model;
+					defaults.thinking = next.thinking;
+					for (const other of runners.values()) other.publishAgent();
+					return json(await r.agentStatus());
+				}
+			}
 			if (segs.length === 4 && segs[3] === "abort" && req.method === "POST") {
 				try {
 					await runner(id).abort();
@@ -206,7 +276,19 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 			if (!p) return errorResponse("missing path", 400);
 			const file = await openSource(opts.root, p);
 			if (!file) return errorResponse("not found", 404);
-			return new Response(file);
+			return sourceResponse(file, p);
+		}
+		if (url.pathname.startsWith("/api/sources/assets/") && req.method === "GET") {
+			let p: string;
+			try {
+				p = decodeURIComponent(url.pathname.slice("/api/sources/assets/".length));
+			} catch {
+				return errorResponse("not found", 404);
+			}
+			if (!SOURCE_ASSET_TYPES[path.extname(p).toLowerCase()]) return errorResponse("not found", 404);
+			const file = await openSource(opts.root, p);
+			if (!file) return errorResponse("not found", 404);
+			return sourceResponse(file, p, true);
 		}
 
 		return errorResponse("not found", 404);

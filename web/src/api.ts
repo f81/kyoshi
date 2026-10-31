@@ -1,6 +1,6 @@
 /** Typed fetch helpers for the plan step 9 routes. All same-origin under
  * /api; non-2xx responses throw { status, error } parsed from { error }. */
-import type { Cell, Notebook, NotebookMeta } from "@shared/types";
+import type { AgentModel, AgentModelRef, AgentStatus, Cell, Notebook, NotebookMeta } from "@shared/types";
 
 export interface WorkspaceInfo {
 	root: string;
@@ -44,10 +44,10 @@ export function getNotebook(id: string): Promise<Notebook> {
 	return request<Notebook>(`/api/notebooks/${id}`);
 }
 
-export function patchNotebook(id: string, title: string): Promise<NotebookMeta> {
+export function patchNotebook(id: string, metadata: Partial<Pick<NotebookMeta, "title" | "teachingMode">>): Promise<NotebookMeta> {
 	return request<NotebookMeta>(`/api/notebooks/${id}`, {
 		method: "PATCH",
-		body: JSON.stringify({ title }),
+		body: JSON.stringify(metadata),
 	});
 }
 
@@ -78,6 +78,26 @@ export function postResponse(
 		method: "POST",
 		body: JSON.stringify(response),
 	});
+}
+
+export function getAgent(id: string): Promise<AgentStatus> {
+	return request<AgentStatus>(`/api/notebooks/${id}/agent`);
+}
+
+export function patchAgent(
+	id: string,
+	patch: { model?: AgentModelRef; thinking?: string; fast?: boolean },
+): Promise<AgentStatus> {
+	return request<AgentStatus>(`/api/notebooks/${id}/agent`, { method: "PATCH", body: JSON.stringify(patch) });
+}
+
+export function listModels(id: string): Promise<{ models: AgentModel[] }> {
+	return request(`/api/notebooks/${id}/agent/models`);
+}
+
+/** Makes this notebook's live model and effort the workspace default. */
+export function saveAgentDefault(id: string): Promise<AgentStatus> {
+	return request<AgentStatus>(`/api/notebooks/${id}/agent/default`, { method: "POST" });
 }
 
 export function listSources(): Promise<{ files: SourceFile[]; truncated: boolean }> {

@@ -57,6 +57,7 @@ function sampleNotebook(): Notebook {
 	return {
 		id: newId("nb_"),
 		title: "Bayes",
+		teachingMode: "standard",
 		createdAt: now,
 		updatedAt: now,
 		version: 1,
@@ -93,6 +94,49 @@ describe("NotebookStore", () => {
 			expect(await readdir(path.join(dir, "notebooks"))).toContain(`${nb.id}.md`);
 			expect(await store.loadNotebook(nb.id)).toEqual(nb);
 			expect(await store.loadNotebook("nb_missing")).toBeNull();
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("new and legacy notebooks default to standard, and both modes round-trip", async () => {
+		const dir = await tmp();
+		try {
+			const store = new NotebookStore(dir);
+			const notebook = await store.createNotebook();
+			expect(notebook.teachingMode).toBe("standard");
+			const file = path.join(dir, "notebooks", `${notebook.id}.json`);
+			const { teachingMode: _mode, ...legacy } = notebook;
+			await writeFile(file, JSON.stringify(legacy));
+			const loaded = (await store.loadNotebook(notebook.id))!;
+			expect(loaded.teachingMode).toBe("standard");
+			expect((await store.listNotebooks())[0]?.teachingMode).toBe("standard");
+			expect(JSON.parse(await readFile(file, "utf8")).teachingMode).toBeUndefined();
+			for (const mode of ["adhd", "standard"] as const) {
+				loaded.teachingMode = mode;
+				await store.saveNotebook(loaded);
+				expect((await store.loadNotebook(notebook.id))?.teachingMode).toBe(mode);
+				expect((await store.listNotebooks())[0]?.teachingMode).toBe(mode);
+			}
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("export failure does not commit rejected metadata or advance its timestamp", async () => {
+		const dir = await tmp();
+		try {
+			const store = new NotebookStore(dir);
+			const notebook = await store.createNotebook();
+			const before = structuredClone(notebook);
+			const markdown = path.join(dir, "notebooks", `${notebook.id}.md`);
+			await rm(markdown);
+			await mkdir(markdown);
+			const updated: Notebook = { ...notebook, title: "Rejected", teachingMode: "adhd" };
+			await expect(store.saveNotebook(updated)).rejects.toThrow();
+			expect(updated.updatedAt).toBe(before.updatedAt);
+			expect(await store.loadNotebook(notebook.id)).toEqual(before);
+			expect((await readdir(path.join(dir, "notebooks"))).some((file) => file.endsWith(".tmp"))).toBe(false);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}

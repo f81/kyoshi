@@ -4,6 +4,8 @@ import type { Cell } from "@shared/types";
 import type { AskAnchor } from "./ask";
 
 export interface NotebookActions {
+	/** Prevent teacher-backed submissions while the next reply's mode is saving. */
+	modeSaving: boolean;
 	/** Ask about a cell: anchors the composer to a quote of it. */
 	ask: (cell: Cell) => void;
 	/** Ask about an arbitrary selection inside a cell. */
@@ -18,6 +20,7 @@ export interface NotebookActions {
 }
 
 export const NotebookActionsContext = createContext<NotebookActions>({
+	modeSaving: false,
 	ask: () => {},
 	askSelection: () => {},
 	respond: () => {},

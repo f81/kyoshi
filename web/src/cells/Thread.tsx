@@ -12,13 +12,16 @@ export function Thread({
 	cells,
 	turns,
 	firstAssistantOfTurn,
+	pendingTurn,
 }: {
 	root: Cell;
 	/** Thread cells in array order (parentId === root.id). */
 	cells: Cell[];
 	turns: Record<string, Turn>;
-	/** Turn ids whose activity line / thinking indicator is active. */
+	/** First assistant (non-prompt) cell id of each turn. */
 	firstAssistantOfTurn: Map<string, string>;
+	/** A running turn in this thread that has produced no assistant cell yet. */
+	pendingTurn?: Turn;
 }) {
 	const { setAnchor } = useNotebookActions();
 	const reply = () => setAnchor({ parentId: root.id } satisfies AskAnchor);
@@ -30,14 +33,13 @@ export function Thread({
 				const isFirstAssistant = firstAssistantOfTurn.get(cell.turnId) === cell.id;
 				const thinking = turn?.status === "running" && !cells.some((c) => c.kind === "content" && c.status === "streaming");
 				return (
-					<div key={cell.id}>
-						{turn && isFirstAssistant && turn.kind !== "prompt" && (
-							<ActivityLine turn={turn} thinking={thinking} />
-						)}
+					<div key={cell.id} className={`thread-cell thread-cell-${cell.kind}`}>
+						{turn && isFirstAssistant && <ActivityLine turn={turn} thinking={thinking} />}
 						<CellContent cell={cell} turnError={turn?.status === "error" ? turn.error : undefined} />
 					</div>
 				);
 			})}
+			{pendingTurn && <ActivityLine turn={pendingTurn} thinking />}
 			<div className="thread-footer">
 				<button type="button" className="ghost-btn" onClick={reply}>
 					Reply in thread

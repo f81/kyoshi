@@ -43,7 +43,7 @@ function McqBody({ cellId, q, response }: { cellId: string; q: Extract<Question,
 			{multi && <div className="multi-hint">Select all that apply</div>}
 			<div className="option-list" role={multi ? "group" : "radiogroup"}>
 				{q.options.map((option, i) => {
-					const chosen = selected.includes(i);
+					const chosen = (response?.selected ?? selected).includes(i);
 					const isCorrect = option.correct;
 					let cls = "option-row";
 					if (answered && chosen && isCorrect) cls += " option-correct";
@@ -58,7 +58,7 @@ function McqBody({ cellId, q, response }: { cellId: string; q: Extract<Question,
 								disabled={answered}
 								onChange={() => toggle(i)}
 							/>
-							<span className="option-text">{option.text}</span>
+							<Markdown className="option-text">{option.text}</Markdown>
 							{answered && isCorrect && <span className="option-mark option-mark-correct">✓</span>}
 							{answered && chosen && !isCorrect && <span className="option-mark option-mark-wrong">✕</span>}
 						</label>
@@ -141,7 +141,7 @@ function ShortBody({ cellId, q, response }: { cellId: string; q: Extract<Questio
 }
 
 function FreeBody({ cellId, q, response }: { cellId: string; q: Extract<Question, { type: "free" }>; response?: Extract<QuestionResponse, { type: "free" }> }) {
-	const { respond } = useNotebookActions();
+	const { respond, modeSaving } = useNotebookActions();
 	const answered = response !== undefined;
 	const feedback = response?.feedback;
 	const [text, setText] = useState(response?.text ?? "");
@@ -175,7 +175,7 @@ function FreeBody({ cellId, q, response }: { cellId: string; q: Extract<Question
 				placeholder="Write your answer… ($…$ renders live)"
 				onChange={(e) => setText(e.target.value)}
 				onKeyDown={(e) => {
-					if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && text.trim()) {
+					if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && text.trim() && !modeSaving) {
 						respond(cellId, { type: "free", text });
 					}
 				}}
@@ -215,10 +215,10 @@ function FreeBody({ cellId, q, response }: { cellId: string; q: Extract<Question
 				<button
 					type="button"
 					className="check-btn"
-					disabled={!text.trim()}
+					disabled={!text.trim() || modeSaving}
 					onClick={() => respond(cellId, { type: "free", text })}
 				>
-					Check
+					{modeSaving ? "Saving mode…" : "Check"}
 				</button>
 			)}
 		</div>
@@ -228,6 +228,10 @@ function FreeBody({ cellId, q, response }: { cellId: string; q: Extract<Question
 export function QuestionCell({ cell }: { cell: Extract<Cell, { kind: "question" }> }) {
 	return (
 		<div className="question-cell">
+			<div className="section-label">
+				Practice · {cell.question.type === "mcq" ? "Multiple choice" : cell.question.type === "short" ? "Short answer" : "Written answer"}
+				{cell.response ? " · answered" : ""}
+			</div>
 			<div className="question-prompt prose-k">
 				<Markdown>{cell.question.prompt}</Markdown>
 			</div>

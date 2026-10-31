@@ -20,6 +20,7 @@ function nb(cells: Cell[]): Notebook {
 	return {
 		id: newId("nb_"),
 		title: "Test",
+		teachingMode: "standard",
 		createdAt: now,
 		updatedAt: now,
 		version: 1,

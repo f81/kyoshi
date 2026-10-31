@@ -1,4 +1,4 @@
-/** React context for opening workspace sources in the right drawer. The
+/** React context for opening workspace sources in the file preview pane. The
  * default is a no-op so components render fine outside a provider. */
 import { createContext, useContext } from "react";
 

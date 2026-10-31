@@ -1,4 +1,5 @@
 /** OmpProcess: one omp agent process per notebook (step 4 of KYOSHI_PLAN.md). */
+import type { TeachingMode } from "../shared/types.ts";
 
 export type RpcHostToolDefinition = {
 	name: string;
@@ -31,10 +32,38 @@ type PendingSend = {
 type PendingPrompt = {
 	resolve: (result: PromptOutcome) => void;
 	reject: (error: Error) => void;
+	outcome?: PromptOutcome;
+};
+
+/** The subset of omp's `Model` that Kyoshi reads. */
+export type RpcModel = {
+	provider: string;
+	id: string;
+	name?: string;
+	thinking?: { mode?: string; efforts?: string[] };
+};
+
+/** The subset of omp's `get_state` payload that Kyoshi reads. */
+export type RpcAgentState = {
+	model?: RpcModel;
+	thinkingLevel?: string;
+	fastModeEnabled?: boolean;
+	fastModeActive?: boolean;
+	contextUsage?: { tokens: number; contextWindow: number; percent: number };
+};
+
+type ChunkFrame = {
+	type: "rpc_chunk";
+	chunkId: string;
+	index: number;
+	count: number;
+	byteLength: number;
+	data: string;
 };
 
 const READY_TIMEOUT_MS = 20_000;
 const IDLE_KILL_MS = 15 * 60 * 1000;
+const DEFAULT_MAX_REASSEMBLED_BYTES = 64 * 1024 * 1024;
 
 export class OmpProcess {
 	dead = false;
@@ -52,6 +81,9 @@ export class OmpProcess {
 	private stdoutBuffer = "";
 	private decoder = new TextDecoder();
 	private readonly ready = Promise.withResolvers<RpcFrame>();
+	/** Protocol v2 chunk sequence being reassembled. */
+	private chunk: { id: string; count: number; byteLength: number; parts: Uint8Array[]; size: number } | null = null;
+	private maxReassembledBytes = DEFAULT_MAX_REASSEMBLED_BYTES;
 
 	constructor(
 		private options: {
@@ -60,6 +92,7 @@ export class OmpProcess {
 			ompBin?: string;
 			model?: string | null;
 			thinking?: string;
+			teachingMode: TeachingMode;
 			hostTools: RpcHostToolDefinition[];
 			onFrame?: (frame: RpcFrame) => void;
 		},
@@ -86,7 +119,7 @@ export class OmpProcess {
 			"--tools",
 			"read,grep,glob,task,web_search",
 			"--system-prompt",
-			`${pkg}/omp/prompts/teacher.md`,
+			`${pkg}/omp/prompts/${options.teachingMode === "adhd" ? "teacher-adhd.md" : "teacher.md"}`,
 			"-e",
 			pkg,
 			"--approval-mode",
@@ -112,13 +145,25 @@ export class OmpProcess {
 		const timer = setTimeout(() => {
 			this.ready.reject(new Error(`omp did not become ready: ${this.stderrTail()}`));
 		}, READY_TIMEOUT_MS);
+		let readyFrame: RpcFrame;
 		try {
-			await this.ready.promise;
+			readyFrame = await this.ready.promise;
 		} finally {
 			clearTimeout(timer);
 		}
+		// v2 chunks oversized responses (the model catalog exceeds v1's 1 MiB frame cap).
+		const versions = readyFrame.supportedProtocolVersions;
+		if (Array.isArray(versions) && versions.includes(2)) {
+			await this.send({ type: "negotiate_protocol", protocolVersion: 2 });
+			if (typeof readyFrame.maxReassembledFrameBytes === "number") {
+				this.maxReassembledBytes = readyFrame.maxReassembledFrameBytes;
+			}
+		}
 		await this.send({ type: "set_event_filter", events: null, messageUpdates: "delta" });
-		await this.send({ type: "open_session", sessionDir: this.options.sessionDir });
+		const opened = await this.send({ type: "open_session", sessionDir: this.options.sessionDir });
+		if ((opened.data as { cancelled?: boolean } | undefined)?.cancelled) {
+			throw new Error("omp session open cancelled");
+		}
 		await this.send({ type: "set_host_tools", tools: this.options.hostTools });
 	}
 
@@ -140,7 +185,7 @@ export class OmpProcess {
 					} catch {
 						continue;
 					}
-					this.handleFrame(frame);
+					this.handleLine(frame);
 				}
 			}
 		} catch {
@@ -183,6 +228,66 @@ export class OmpProcess {
 		this.idleTimer.unref?.();
 	}
 
+	/** Reassembles protocol v2 `rpc_chunk` sequences; any other frame passes straight through. */
+	private handleLine(frame: RpcFrame): void {
+		if (frame.type !== "rpc_chunk") {
+			if (this.chunk) this.dropChunk("chunk sequence interrupted");
+			this.handleFrame(frame);
+			return;
+		}
+		const c = frame as unknown as ChunkFrame;
+		if (
+			typeof c.chunkId !== "string" ||
+			!Number.isInteger(c.index) ||
+			!Number.isInteger(c.count) ||
+			c.count < 1 ||
+			!Number.isInteger(c.byteLength) ||
+			typeof c.data !== "string"
+		) {
+			this.dropChunk("malformed rpc_chunk");
+			return;
+		}
+		if (c.index === 0) {
+			if (this.chunk) this.dropChunk("chunk sequence interleaved");
+			if (c.byteLength > this.maxReassembledBytes) {
+				this.stderrLines.push(`kyoshi: rpc_chunk ${c.chunkId} exceeds reassembly limit`);
+				return;
+			}
+			this.chunk = { id: c.chunkId, count: c.count, byteLength: c.byteLength, parts: [], size: 0 };
+		}
+		const seq = this.chunk;
+		if (!seq || seq.id !== c.chunkId || seq.count !== c.count || seq.parts.length !== c.index) {
+			this.dropChunk("chunk out of sequence");
+			return;
+		}
+		const bytes = Buffer.from(c.data, "base64");
+		seq.parts.push(bytes);
+		seq.size += bytes.byteLength;
+		if (seq.size > seq.byteLength) {
+			this.dropChunk("chunk sequence longer than byteLength");
+			return;
+		}
+		if (seq.parts.length < seq.count) return;
+		this.chunk = null;
+		if (seq.size !== seq.byteLength) {
+			this.stderrLines.push(`kyoshi: rpc_chunk ${seq.id} length mismatch`);
+			return;
+		}
+		let logical: RpcFrame;
+		try {
+			logical = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(seq.parts)));
+		} catch {
+			this.stderrLines.push(`kyoshi: rpc_chunk ${seq.id} is not valid UTF-8 JSON`);
+			return;
+		}
+		this.handleFrame(logical);
+	}
+
+	private dropChunk(reason: string): void {
+		this.stderrLines.push(`kyoshi: ${reason}${this.chunk ? ` (${this.chunk.id})` : ""}`);
+		this.chunk = null;
+	}
+
 	private handleFrame(frame: RpcFrame): void {
 		this.rawFrameListener?.(frame);
 		if (frame.type === "ready") {
@@ -219,11 +324,25 @@ export class OmpProcess {
 				const id = typeof frame.id === "string" ? frame.id : null;
 				const prompt = id === null ? undefined : this.pendingPrompts.get(id);
 				if (!prompt) return;
-				this.pendingPrompts.delete(id!);
-				prompt.resolve({
+				const outcome: PromptOutcome = {
 					status: frame.status === "aborted" ? "aborted" : frame.status === "error" ? "error" : "completed",
 					error: typeof frame.error === "string" ? frame.error : undefined,
-				});
+				};
+				// A yield can precede background-task follow-ups. Keep folding them into this turn.
+				if (frame.sessionSettled === false) {
+					prompt.outcome = outcome;
+				} else {
+					this.pendingPrompts.delete(id!);
+					prompt.resolve(outcome);
+				}
+				return;
+			}
+			case "session_settled": {
+				for (const [id, prompt] of this.pendingPrompts) {
+					if (!prompt.outcome) continue;
+					this.pendingPrompts.delete(id);
+					prompt.resolve(prompt.outcome);
+				}
 				return;
 			}
 			case "host_tool_call": {
@@ -293,6 +412,33 @@ export class OmpProcess {
 		this.writeRaw({ type: "abort" });
 	}
 
+	async getState(): Promise<RpcAgentState> {
+		return ((await this.send({ type: "get_state" })).data ?? {}) as RpcAgentState;
+	}
+
+	async availableModels(): Promise<RpcModel[]> {
+		const data = (await this.send({ type: "get_available_models" })).data as { models?: RpcModel[] } | undefined;
+		return data?.models ?? [];
+	}
+
+	async setModel(provider: string, modelId: string): Promise<void> {
+		await this.send({ type: "set_model", provider, modelId });
+	}
+
+	async thinkingLevels(): Promise<string[]> {
+		const data = (await this.send({ type: "get_available_thinking_levels" })).data as { levels?: string[] } | undefined;
+		return data?.levels ?? [];
+	}
+
+	/** omp accepts unknown levels silently; callers validate against thinkingLevels() first. */
+	async setThinkingLevel(level: string): Promise<void> {
+		await this.send({ type: "set_thinking_level", level });
+	}
+
+	async setFastMode(enabled: boolean): Promise<{ enabled: boolean; active: boolean }> {
+		return (await this.send({ type: "set_fast_mode", enabled })).data as { enabled: boolean; active: boolean };
+	}
+
 	onEvent(fn: (frame: RpcFrame) => void): void {
 		this.eventListeners.push(fn);
 	}
@@ -310,6 +456,15 @@ export class OmpProcess {
 		for (const pending of this.pendingPrompts.values()) pending.reject(error);
 		this.pendingPrompts.clear();
 		this.pendingHostTools.clear();
+	}
+
+	/** RPC EOF drains accepted work and flushes the saved transcript before exiting. */
+	async close(): Promise<void> {
+		if (this.dead) return;
+		clearTimeout(this.idleTimer);
+		this.proc.stdin.end();
+		const code = await this.proc.exited;
+		if (code !== 0) throw new Error(`omp failed to save session (code ${code}): ${this.stderrTail()}`);
 	}
 
 	kill(): void {

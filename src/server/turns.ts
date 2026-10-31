@@ -3,6 +3,11 @@ import path from "node:path";
 import { gradeMcq, gradeShort } from "../shared/grading/index.ts";
 import {
 	newId,
+	type AgentDefaults,
+	type AgentModel,
+	type AgentModelRef,
+	type AgentPrefs,
+	type AgentStatus,
 	type Cell,
 	type CellId,
 	type Notebook,
@@ -10,11 +15,20 @@ import {
 	type Question,
 	type QuestionResponse,
 	type ServerEvent,
+	type TeachingMode,
 	type Turn,
 } from "../shared/types.ts";
-import { OmpProcess, type HostToolCall, type HostToolResult, type PromptOutcome, type RpcFrame } from "./omp.ts";
+import {
+	OmpProcess,
+	type HostToolCall,
+	type HostToolResult,
+	type PromptOutcome,
+	type RpcAgentState,
+	type RpcFrame,
+	type RpcModel,
+} from "./omp.ts";
 import { TOOL_DEFS, runHostTool } from "./tools.ts";
-import type { NotebookStore } from "./store.ts";
+import { normalizeNotebook, type NotebookStore } from "./store.ts";
 
 export class TurnError extends Error {
 	constructor(
@@ -32,8 +46,17 @@ type OmpLike = {
 	abort(): void;
 	onEvent(fn: (frame: RpcFrame) => void): void;
 	onHostToolCall(fn: (call: HostToolCall) => Promise<HostToolResult>): void;
+	close(): Promise<void>;
 	kill(): void;
+	getState(): Promise<RpcAgentState>;
+	availableModels(): Promise<RpcModel[]>;
+	setModel(provider: string, modelId: string): Promise<void>;
+	thinkingLevels(): Promise<string[]>;
+	setThinkingLevel(level: string): Promise<void>;
+	setFastMode(enabled: boolean): Promise<{ enabled: boolean; active: boolean }>;
 };
+
+export type AgentPatch = { model?: AgentModelRef; thinking?: string; fast?: boolean };
 
 const HOST_TOOL_NAMES = new Set(TOOL_DEFS.map((t) => t.name));
 
@@ -41,11 +64,15 @@ export interface TurnRunnerOptions {
 	root: string;
 	kyoshiDir: string;
 	ompBin: string;
-	model: string | null;
-	thinking: string;
+	/** Shared, mutable workspace defaults; read at every spawn. */
+	defaults: AgentDefaults;
 	store: NotebookStore;
 	notebook: Notebook;
-	ompFactory?: (sessionDir: string) => OmpProcess;
+	ompFactory?: (sessionDir: string, teachingMode: TeachingMode) => OmpLike;
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }
 
 function toolLabel(tool: string, args: Record<string, unknown>): string {
@@ -80,7 +107,13 @@ export class TurnRunner {
 	private omp: OmpLike | null = null;
 	private turn: Turn | null = null;
 	private currentContentId: CellId | null = null;
-	private queuedAnswersTurnId: string | null = null;
+	private queuedAnswersTurnIds = new Set<string>();
+	private pendingAnswers = 0;
+	private modeChange: Promise<void> | null = null;
+	/** An agent model/effort change owns the idle session until it settles. */
+	private agentChange: Promise<unknown> | null = null;
+	private ompStarting: Promise<OmpLike> | null = null;
+	private modelsCache: { omp: OmpLike; models: Promise<AgentModel[]> } | null = null;
 	private dirtyCells = new Map<CellId, Cell>();
 	private cellTimer: ReturnType<typeof setTimeout> | null = null;
 	private persistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -90,6 +123,7 @@ export class TurnRunner {
 
 	constructor(opts: TurnRunnerOptions) {
 		this.opts = opts;
+		normalizeNotebook(opts.notebook);
 	}
 
 	get notebook(): Notebook {
@@ -97,15 +131,16 @@ export class TurnRunner {
 	}
 
 	get meta(): NotebookMeta {
-		const { id, title, createdAt, updatedAt } = this.notebook;
-		return { id, title, createdAt, updatedAt };
+		const { id, title, teachingMode, createdAt, updatedAt } = this.notebook;
+		return { id, title, teachingMode, createdAt, updatedAt };
 	}
 
 	get busy(): boolean {
-		return this.turn?.status === "running" || this.queuedAnswersTurnId !== null || this.finalizing;
+		return this.turn?.status === "running" || this.queuedAnswersTurnIds.size > 0 ||
+			this.pendingAnswers > 0 || this.finalizing || this.modeChange !== null || this.agentChange !== null;
 	}
 
-	/** Serialized persistence: store.saveNotebook uses a fixed tmp path, so saves must not overlap. */
+	/** Serialize persistence and metadata commits so later saves cannot restore stale metadata. */
 	private save(): Promise<void> {
 		const next = this.saveChain.then(() => this.opts.store.saveNotebook(this.notebook));
 		this.saveChain = next.catch(() => {});
@@ -216,32 +251,212 @@ export class TurnRunner {
 		await this.finishTurn(outcome);
 	}
 
+	/** One live omp per notebook; concurrent callers share a single startup. */
 	private ensureOmp(): Promise<OmpLike> {
 		if (this.omp && !this.omp.dead) return Promise.resolve(this.omp);
+		if (this.ompStarting) return this.ompStarting;
 		this.omp = null;
 		const sessionDir = path.join(this.opts.kyoshiDir, "sessions", this.notebook.id);
 		const created: OmpLike = this.opts.ompFactory
-			? this.opts.ompFactory(sessionDir)
+			? this.opts.ompFactory(sessionDir, this.notebook.teachingMode)
 			: new OmpProcess({
 					root: this.opts.root,
 					sessionDir,
 					ompBin: this.opts.ompBin,
-					model: this.opts.model,
-					thinking: this.opts.thinking,
+					model: this.opts.defaults.model,
+					thinking: this.opts.defaults.thinking,
+					teachingMode: this.notebook.teachingMode,
 					hostTools: TOOL_DEFS,
 				});
 		created.onEvent((frame) => this.onFrame(frame));
 		created.onHostToolCall((call) => runHostTool(call, this));
-		return created
+		const starting = created
 			.start()
+			.then(() => this.applyPrefs(created))
 			.then(() => {
 				this.omp = created;
 				return created;
 			})
 			.catch((error) => {
 				this.omp = null;
+				created.kill();
 				throw error;
+			})
+			.finally(() => {
+				if (this.ompStarting === starting) this.ompStarting = null;
 			});
+		this.ompStarting = starting;
+		return starting;
+	}
+
+	/** Re-applies notebook overrides to a fresh process. A preference omp no longer accepts
+	 * (model removed from the catalog, effort or fast mode unsupported) is dropped and persisted,
+	 * so a stale choice can never keep the notebook from starting. */
+	private async applyPrefs(omp: OmpLike): Promise<void> {
+		const prefs = this.notebook.agent;
+		if (!prefs) return;
+		const dropped: string[] = [];
+		if (prefs.model) {
+			try {
+				await omp.setModel(prefs.model.provider, prefs.model.id);
+			} catch (error) {
+				dropped.push(`model ${prefs.model.provider}/${prefs.model.id} (${errorMessage(error)})`);
+				delete prefs.model;
+			}
+		}
+		if (prefs.thinking !== undefined) {
+			if ((await omp.thinkingLevels()).includes(prefs.thinking)) {
+				await omp.setThinkingLevel(prefs.thinking);
+			} else {
+				dropped.push(`thinking level ${prefs.thinking}`);
+				delete prefs.thinking;
+			}
+		}
+		if (prefs.fast !== undefined) {
+			try {
+				await omp.setFastMode(prefs.fast);
+			} catch (error) {
+				dropped.push(`fast mode (${errorMessage(error)})`);
+				delete prefs.fast;
+			}
+		}
+		if (dropped.length > 0) {
+			console.warn(`kyoshi: notebook ${this.notebook.id} dropped saved ${dropped.join(", ")}`);
+			await this.save();
+		}
+	}
+
+	private async readStatus(omp: OmpLike): Promise<AgentStatus> {
+		const [state, thinkingLevels] = await Promise.all([omp.getState(), omp.thinkingLevels()]);
+		const usage = state.contextUsage;
+		return {
+			model: state.model
+				? { provider: state.model.provider, id: state.model.id, name: state.model.name ?? state.model.id }
+				: null,
+			thinking: state.thinkingLevel ?? null,
+			thinkingLevels,
+			fast: { enabled: state.fastModeEnabled === true, active: state.fastModeActive === true },
+			context: usage ? { tokens: usage.tokens, window: usage.contextWindow, percent: usage.percent } : null,
+			prefs: { ...this.notebook.agent },
+			defaults: { ...this.opts.defaults },
+		};
+	}
+
+	private async liveOmp(): Promise<OmpLike> {
+		// A status read during a mode commit must not respawn omp with the outgoing prompt.
+		while (this.modeChange) await this.modeChange.catch(() => {});
+		try {
+			return await this.ensureOmp();
+		} catch (error) {
+			throw new TurnError(502, `omp_start_failed: ${errorMessage(error)}`);
+		}
+	}
+
+	/** Live model, effort and speed tier; starts omp when it is not running. */
+	async agentStatus(): Promise<AgentStatus> {
+		return this.readStatus(await this.liveOmp());
+	}
+
+	/** omp's model catalog, cached for the life of the process. */
+	async listModels(): Promise<AgentModel[]> {
+		const omp = await this.liveOmp();
+		if (this.modelsCache?.omp !== omp) {
+			const models = omp.availableModels().then((list) =>
+				list.map((m) => ({
+					provider: m.provider,
+					id: m.id,
+					name: m.name ?? m.id,
+					efforts: m.thinking?.efforts ?? [],
+				})),
+			);
+			models.catch(() => {
+				if (this.modelsCache?.models === models) this.modelsCache = null;
+			});
+			this.modelsCache = { omp, models };
+		}
+		return this.modelsCache.models;
+	}
+
+	/** Applies model, then effort, then fast mode to the live session and saves them as notebook overrides. */
+	async updateAgent(patch: AgentPatch): Promise<AgentStatus> {
+		const { model, thinking, fast } = patch;
+		if (
+			model !== undefined &&
+			(typeof model !== "object" || model === null || typeof model.provider !== "string" ||
+				typeof model.id !== "string" || !model.provider || !model.id)
+		) {
+			throw new TurnError(400, "model must be { provider, id }");
+		}
+		if (thinking !== undefined && (typeof thinking !== "string" || !thinking)) {
+			throw new TurnError(400, "thinking must be a level name");
+		}
+		if (fast !== undefined && typeof fast !== "boolean") throw new TurnError(400, "fast must be a boolean");
+		if (model === undefined && thinking === undefined && fast === undefined) {
+			throw new TurnError(400, "empty agent update");
+		}
+		if (this.busy) throw new TurnError(409, "turn_running");
+
+		const change = (async () => {
+			const omp = await this.liveOmp();
+			const prefs: AgentPrefs = { ...this.notebook.agent };
+			if (model) {
+				try {
+					await omp.setModel(model.provider, model.id);
+				} catch (error) {
+					throw new TurnError(400, errorMessage(error));
+				}
+				prefs.model = { provider: model.provider, id: model.id };
+			}
+			if (thinking !== undefined) {
+				const levels = await omp.thinkingLevels();
+				if (!levels.includes(thinking)) {
+					throw new TurnError(400, `thinking level ${thinking} is not available for this model (${levels.join(", ")})`);
+				}
+				await omp.setThinkingLevel(thinking);
+			}
+			if (fast !== undefined) {
+				try {
+					await omp.setFastMode(fast);
+				} catch (error) {
+					throw new TurnError(400, errorMessage(error));
+				}
+			}
+			const status = await this.readStatus(omp);
+			// Record what omp actually selected: a model switch may clamp effort or disable fast mode.
+			if (thinking !== undefined || (model && prefs.thinking !== undefined)) {
+				if (status.thinking === null) delete prefs.thinking;
+				else prefs.thinking = status.thinking;
+			}
+			if (fast !== undefined || (model && prefs.fast !== undefined)) prefs.fast = status.fast.enabled;
+			const previous = this.notebook.agent;
+			this.notebook.agent = prefs;
+			try {
+				await this.save();
+			} catch (error) {
+				this.notebook.agent = previous;
+				throw error;
+			}
+			status.prefs = { ...prefs };
+			this.broadcast({ type: "agent", agent: status });
+			return status;
+		})();
+		this.agentChange = change;
+		try {
+			return await change;
+		} finally {
+			if (this.agentChange === change) this.agentChange = null;
+			this.startQueuedAnswers();
+		}
+	}
+
+	/** Pushes fresh status (context usage, clamped effort, changed defaults) to subscribers without starting omp. */
+	publishAgent(): void {
+		const omp = this.omp;
+		if (!omp || omp.dead) return;
+		void this.readStatus(omp).then(
+			(agent) => this.broadcast({ type: "agent", agent }),
+			() => {},
+		);
 	}
 
 	/** Folds an omp event frame into the running turn. */
@@ -355,14 +570,9 @@ export class TurnRunner {
 		for (const cell of touched) this.broadcast({ type: "cell", cell });
 
 		this.turn = null;
-		const queued = this.queuedAnswersTurnId;
-		if (queued !== null) {
-			// startAnswersTurn registers its turn synchronously, so busy stays true across the handoff.
-			this.finalizing = false;
-			await this.startAnswersTurn(queued);
-			return;
-		}
 		this.finalizing = false;
+		this.startQueuedAnswers();
+		this.publishAgent();
 	}
 
 	async abort(): Promise<void> {
@@ -373,6 +583,8 @@ export class TurnRunner {
 		cellId: CellId,
 		payload: { type: "mcq"; selected: number[] } | { type: "short"; input: string } | { type: "free"; text: string },
 	): Promise<Cell> {
+		// A mode update owns the idle session until its durable commit (or rollback).
+		while (this.modeChange) await this.modeChange.catch(() => {});
 		const cell = this.notebook.cells.find((c) => c.id === cellId);
 		if (!cell) throw new TurnError(404, `unknown cell ${cellId}`);
 		if (cell.kind !== "question") throw new TurnError(404, "not a question");
@@ -398,8 +610,13 @@ export class TurnRunner {
 		}
 		cell.response = response;
 
-		await this.save();
-		this.broadcast({ type: "cell", cell });
+		this.pendingAnswers++;
+		try {
+			await this.save();
+			this.broadcast({ type: "cell", cell });
+		} finally {
+			this.pendingAnswers--;
+		}
 		this.checkAnswerBatch(cell.turnId);
 		return cell;
 	}
@@ -413,11 +630,17 @@ export class TurnRunner {
 		);
 		if (questions.length === 0 || !questions.every((c) => c.response !== undefined)) return;
 		turn.answersReported = true;
-		if (this.busy) {
-			this.queuedAnswersTurnId = turnId;
-			return;
-		}
-		void this.startAnswersTurn(turnId);
+		this.queuedAnswersTurnIds.add(turnId);
+		this.startQueuedAnswers();
+	}
+
+	private startQueuedAnswers(): void {
+		if (this.turn || this.finalizing || this.pendingAnswers > 0 || this.modeChange || this.agentChange) return;
+		const queued = this.queuedAnswersTurnIds.values().next().value;
+		if (queued === undefined) return;
+		this.queuedAnswersTurnIds.delete(queued);
+		// Admission is synchronous, so no idle gap exists between queued turns.
+		void this.startAnswersTurn(queued);
 	}
 
 	private buildAnswersMessage(turnId: string): { message: string; parentId?: CellId } {
@@ -478,12 +701,47 @@ export class TurnRunner {
 		await this.runPrompt(omp, message);
 	}
 
-	setTitle(title: string): NotebookMeta {
-		if (title.length < 1 || title.length > 120) throw new TurnError(400, "invalid title");
-		this.notebook.title = title;
-		void this.save();
-		this.broadcast({ type: "meta", meta: this.meta });
-		return this.meta;
+	async updateMetadata(patch: { title?: string; teachingMode?: TeachingMode }): Promise<NotebookMeta> {
+		const { title, teachingMode } = patch;
+		if (title !== undefined && (typeof title !== "string" || title.length < 1 || title.length > 120)) {
+			throw new TurnError(400, "title must be 1-120 characters");
+		}
+		if (teachingMode !== undefined && teachingMode !== "standard" && teachingMode !== "adhd") {
+			throw new TurnError(400, "invalid teachingMode");
+		}
+		if (title === undefined && teachingMode === undefined) throw new TurnError(400, "empty notebook update");
+		const modeChanged = teachingMode !== undefined && teachingMode !== this.notebook.teachingMode;
+		if (modeChanged && this.busy) throw new TurnError(409, "turn_running");
+
+		const next = this.saveChain.then(async () => {
+			if (modeChanged) {
+				// EOF lets OMP flush its session before a new prompt process resumes the same directory.
+				// A status read may be mid-startup; that process carries the old prompt too.
+				const live = this.omp ?? (await this.ompStarting?.catch(() => null));
+				await live?.close();
+				this.omp = null;
+			}
+			const updated: Notebook = {
+				...this.notebook,
+				...(title !== undefined ? { title } : {}),
+				...(modeChanged ? { teachingMode: teachingMode! } : {}),
+			};
+			await this.opts.store.saveNotebook(updated);
+			// Publish only after persistence succeeds; failures leave live metadata unchanged.
+			this.notebook.title = updated.title;
+			this.notebook.teachingMode = updated.teachingMode;
+			this.notebook.updatedAt = updated.updatedAt;
+			this.broadcast({ type: "meta", meta: this.meta });
+		});
+		this.saveChain = next.catch(() => {});
+		if (modeChanged) this.modeChange = next;
+		try {
+			await next;
+			return this.meta;
+		} finally {
+			if (this.modeChange === next) this.modeChange = null;
+			this.startQueuedAnswers();
+		}
 	}
 
 	addQuestion(q: Question): CellId {

@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { HostToolCall, HostToolResult, OmpProcess, PromptOutcome, RpcFrame } from "../src/server/omp.ts";
+import type { HostToolCall, HostToolResult, PromptOutcome, RpcAgentState, RpcFrame, RpcModel } from "../src/server/omp.ts";
 import { NotebookStore } from "../src/server/store.ts";
 import { runHostTool } from "../src/server/tools.ts";
 import { TurnError, TurnRunner } from "../src/server/turns.ts";
-import type { Cell, Notebook, Question, ServerEvent } from "../src/shared/types.ts";
+import type { Cell, Notebook, Question, ServerEvent, TeachingMode } from "../src/shared/types.ts";
 
 const NON_EVENT_FRAMES = new Set(["ready", "response", "prompt_result", "host_tool_result"]);
 
@@ -46,8 +46,32 @@ class FakeOmp {
 		this.promptResolve = null;
 	}
 
+	async close(): Promise<void> {
+		this.dead = true;
+	}
+
 	kill(): void {
 		this.dead = true;
+	}
+
+	async getState(): Promise<RpcAgentState> {
+		return {};
+	}
+
+	async availableModels(): Promise<RpcModel[]> {
+		return [];
+	}
+
+	async setModel(_provider: string, _modelId: string): Promise<void> {}
+
+	async thinkingLevels(): Promise<string[]> {
+		return ["off"];
+	}
+
+	async setThinkingLevel(_level: string): Promise<void> {}
+
+	async setFastMode(enabled: boolean): Promise<{ enabled: boolean; active: boolean }> {
+		return { enabled, active: enabled };
 	}
 
 	/** Feeds every frame in order: host calls go through runHostTool, the rest to onEvent. */
@@ -71,31 +95,29 @@ class FakeOmp {
 	}
 }
 
-function makeRunner(notebook: Notebook, kyoshiDir: string, frames: RpcFrame[]): {
+function makeRunner(notebook: Notebook, kyoshiDir: string, frames: RpcFrame[], store = new NotebookStore(kyoshiDir)): {
 	runner: TurnRunner;
-	box: { runner?: TurnRunner; omp?: FakeOmp };
+	box: { runner?: TurnRunner; omp?: FakeOmp; spawnedModes: TeachingMode[] };
 } {
-	const box: { runner?: TurnRunner; omp?: FakeOmp } = {};
-	const store = new NotebookStore(kyoshiDir);
+	const box: { runner?: TurnRunner; omp?: FakeOmp; spawnedModes: TeachingMode[] } = { spawnedModes: [] };
 	const runner = new TurnRunner({
 		root: kyoshiDir,
 		kyoshiDir,
 		ompBin: "omp",
-		model: null,
-		thinking: "off",
+		defaults: { model: null, thinking: "off" },
 		store,
 		notebook,
-		// Test seam: the fake structurally matches OmpProcess.
-		ompFactory: () => {
+		ompFactory: (_sessionDir, teachingMode) => {
+			box.spawnedModes.push(teachingMode);
 			box.omp = new FakeOmp(frames, box);
-			return box.omp as unknown as OmpProcess;
+			return box.omp;
 		},
 	});
 	box.runner = runner;
 	return { runner, box };
 }
 
-/** Resolves when the settled turn has been persisted and broadcast (finishTurn flips busy early). */
+/** Resolves when the settled turn has been persisted and broadcast. */
 async function awaitTurnEnd(runner: TurnRunner): Promise<void> {
 	const settled = Promise.withResolvers<void>();
 	const unsubscribe = runner.subscribe((ev) => {
@@ -108,6 +130,19 @@ async function awaitTurnEnd(runner: TurnRunner): Promise<void> {
 	else await settled.promise;
 	// finishTurn flips status before its save; drain the serialized save chain.
 	await (runner as unknown as { saveChain: Promise<void> }).saveChain;
+}
+
+function pauseNextSave(store: NotebookStore): { entered: Promise<void>; release: () => void } {
+	const entered = Promise.withResolvers<void>();
+	const gate = Promise.withResolvers<void>();
+	const save = store.saveNotebook.bind(store);
+	store.saveNotebook = async (notebook) => {
+		store.saveNotebook = save;
+		entered.resolve();
+		await gate.promise;
+		await save(notebook);
+	};
+	return { entered: entered.promise, release: () => gate.resolve() };
 }
 
 function mcqQuestion(name: string): Question {
@@ -296,5 +331,169 @@ describe("TurnRunner", () => {
 		} catch (error) {
 			expect((error as TurnError).status).toBe(404);
 		}
+	});
+
+	test("both mode transitions retain notebook history and the saved OMP conversation", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
+		await runner.startPrompt({ text: "Remember the earlier lesson" });
+		await box.omp!.play();
+		await awaitTurnEnd(runner);
+		const sessionDir = path.join(kyoshiDir, "sessions", notebook.id);
+		await mkdir(sessionDir, { recursive: true });
+		const sessionFile = path.join(sessionDir, "conversation.jsonl");
+		const session = '{"message":"earlier conversation"}\n';
+		await writeFile(sessionFile, session);
+		const events: ServerEvent[] = [];
+		runner.subscribe((event) => events.push(event));
+
+		for (const teachingMode of ["adhd", "standard"] as const) {
+			const history = structuredClone({ cells: notebook.cells, turns: notebook.turns });
+			const previousProcess = box.omp!;
+			const meta = await runner.updateMetadata({ teachingMode });
+			expect(meta.teachingMode).toBe(teachingMode);
+			expect(previousProcess.dead).toBe(true);
+			expect(previousProcess.aborted).toBe(false);
+			expect({ cells: notebook.cells, turns: notebook.turns }).toEqual(history);
+			expect(await readFile(sessionFile, "utf8")).toBe(session);
+			expect((await store.loadNotebook(notebook.id))?.teachingMode).toBe(teachingMode);
+			expect(events.at(-1)).toEqual({ type: "meta", meta });
+			await runner.startPrompt({ text: `Continue in ${teachingMode}` });
+			expect(box.omp).not.toBe(previousProcess);
+			await box.omp!.play();
+			await awaitTurnEnd(runner);
+		}
+		expect(notebook.cells.filter((cell) => cell.kind === "prompt")).toHaveLength(3);
+	});
+
+	test("mode changes reject during turn finalization without mutating metadata or history", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
+		await runner.startPrompt({ text: "Keep this lesson" });
+		const gate = pauseNextSave(store);
+		await box.omp!.play();
+		await gate.entered;
+		const before = structuredClone(notebook);
+		try {
+			await expect(runner.updateMetadata({ title: "Rejected", teachingMode: "adhd" })).rejects.toMatchObject({
+				status: 409, code: "turn_running",
+			});
+			expect(notebook).toEqual(before);
+			expect(box.omp!.dead).toBe(false);
+		} finally {
+			gate.release();
+		}
+		await awaitTurnEnd(runner);
+		await runner.updateMetadata({ teachingMode: "adhd" });
+	});
+
+	test("queued answers keep mode changes busy and drain once without dropping responses", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
+		await runner.startPrompt({ text: "Quiz" });
+		const questionId = runner.addQuestion(mcqQuestion("queued"));
+		const answersDone = Promise.withResolvers<void>();
+		runner.subscribe((event) => {
+			if (event.type === "turn" && event.turn.kind === "answers" && event.turn.status === "completed") answersDone.resolve();
+		});
+		await runner.answer(questionId, { type: "mcq", selected: [0] });
+		await expect(runner.updateMetadata({ teachingMode: "adhd" })).rejects.toMatchObject({ status: 409 });
+		await box.omp!.play();
+		await answersDone.promise;
+		await awaitTurnEnd(runner);
+		expect(box.omp!.messages).toHaveLength(2);
+		expect(Object.values(notebook.turns).filter((turn) => turn.kind === "answers")).toHaveLength(1);
+		const question = notebook.cells.find((cell) => cell.id === questionId);
+		expect(question?.kind === "question" && question.response?.type === "mcq" && question.response.correct).toBe(true);
+		await runner.updateMetadata({ teachingMode: "adhd" });
+	});
+
+	test("an answer being saved cannot race a mode change before its feedback turn", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
+		await runner.startPrompt({ text: "Quiz" });
+		const questionId = runner.addQuestion(mcqQuestion("saving"));
+		await box.omp!.play();
+		await awaitTurnEnd(runner);
+		const gate = pauseNextSave(store);
+		const answer = runner.answer(questionId, { type: "mcq", selected: [0] });
+		await gate.entered;
+		try {
+			await expect(runner.updateMetadata({ teachingMode: "adhd" })).rejects.toMatchObject({ status: 409 });
+			expect(notebook.teachingMode).toBe("standard");
+		} finally {
+			gate.release();
+		}
+		await answer;
+		await awaitTurnEnd(runner);
+		expect(box.omp!.messages).toHaveLength(2);
+	});
+
+	test("a failed metadata save publishes nothing and leaves persisted and live metadata unchanged", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const { runner } = makeRunner(notebook, kyoshiDir, [], store);
+		const before = structuredClone(notebook);
+		const events: ServerEvent[] = [];
+		runner.subscribe((event) => events.push(event));
+		const save = store.saveNotebook.bind(store);
+		store.saveNotebook = async () => { throw new Error("disk full"); };
+		await expect(runner.updateMetadata({ title: "Not committed", teachingMode: "adhd" })).rejects.toThrow("disk full");
+		expect(notebook).toEqual(before);
+		expect(await store.loadNotebook(notebook.id)).toEqual(before);
+		expect(events).toEqual([]);
+		expect(runner.busy).toBe(false);
+		store.saveNotebook = save;
+		expect((await runner.updateMetadata({ title: "Committed", teachingMode: "adhd" })).teachingMode).toBe("adhd");
+	});
+
+	test("a mode commit holds turn admission and leaves title-only edits intact", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
+		const gate = pauseNextSave(store);
+		const change = runner.updateMetadata({ teachingMode: "adhd" });
+		await gate.entered;
+		const rename = runner.updateMetadata({ title: "Renamed while committing" });
+		try {
+			await expect(runner.startPrompt({ text: "Too early" })).rejects.toMatchObject({ status: 409 });
+			expect(notebook.teachingMode).toBe("standard");
+			expect(notebook.cells).toEqual([]);
+		} finally {
+			gate.release();
+		}
+		await change;
+		await rename;
+		expect(notebook.title).toBe("Renamed while committing");
+		expect(notebook.teachingMode).toBe("adhd");
+		await runner.startPrompt({ text: "Continue" });
+		await box.omp!.play();
+		await awaitTurnEnd(runner);
+	});
+
+	test("a status read during a mode commit starts omp with the committed prompt", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [], store);
+		await runner.agentStatus();
+		const gate = pauseNextSave(store);
+		const change = runner.updateMetadata({ teachingMode: "adhd" });
+		await gate.entered;
+		const status = runner.agentStatus();
+		gate.release();
+		await change;
+		await status;
+		expect(box.spawnedModes).toEqual(["standard", "adhd"]);
 	});
 });

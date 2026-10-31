@@ -3,6 +3,12 @@ import path from "node:path";
 import type { Cell, Notebook, NotebookMeta } from "../shared/types.ts";
 import { newId } from "../shared/types.ts";
 
+/** Legacy notebooks acquire the same default at every loading boundary. */
+export function normalizeNotebook(nb: Notebook): Notebook {
+	nb.teachingMode ??= "standard";
+	return nb;
+}
+
 function callout(type: string, title: string, body: string[], collapsed = false): string[] {
 	const head = `> [!${type}]${collapsed ? "-" : ""}${title ? ` ${title}` : ""}`;
 	return [head, ...body.map((l) => `> ${l}`)];
@@ -102,10 +108,11 @@ export class NotebookStore {
 			if (!name.endsWith(".json")) continue;
 			const file = path.join(this.dir, name);
 			try {
-				const nb = JSON.parse(await readFile(file, "utf8")) as Notebook;
+				const nb = normalizeNotebook(JSON.parse(await readFile(file, "utf8")) as Notebook);
 				metas.push({
 					id: nb.id,
 					title: nb.title,
+					teachingMode: nb.teachingMode,
 					createdAt: nb.createdAt,
 					updatedAt: nb.updatedAt,
 				});
@@ -121,6 +128,7 @@ export class NotebookStore {
 		const nb: Notebook = {
 			id: newId("nb_"),
 			title: "Untitled notebook",
+			teachingMode: "standard",
 			createdAt: now,
 			updatedAt: now,
 			version: 1,
@@ -134,7 +142,7 @@ export class NotebookStore {
 	async loadNotebook(id: string): Promise<Notebook | null> {
 		try {
 			const raw = await readFile(path.join(this.dir, `${id}.json`), "utf8");
-			return JSON.parse(raw) as Notebook;
+			return normalizeNotebook(JSON.parse(raw) as Notebook);
 		} catch {
 			return null;
 		}
@@ -146,12 +154,23 @@ export class NotebookStore {
 		const prev = this.saveChains.get(nb.id) ?? Promise.resolve();
 		const next = prev.catch(() => {}).then(async () => {
 			await mkdir(this.dir, { recursive: true });
-			nb.updatedAt = new Date().toISOString();
+			const updatedAt = new Date().toISOString();
+			const saved = { ...nb, updatedAt };
 			const target = path.join(this.dir, `${nb.id}.json`);
-			const tmpPath = `${target}.${process.pid}.${Date.now()}.tmp`;
-			await writeFile(tmpPath, JSON.stringify(nb, null, 2) + "\n");
-			await rename(tmpPath, target);
-			await writeFile(path.join(this.dir, `${nb.id}.md`), renderNotebookMarkdown(nb));
+			const markdown = path.join(this.dir, `${nb.id}.md`);
+			const suffix = `.${process.pid}.${Date.now()}.tmp`;
+			const tmpPath = target + suffix;
+			const tmpMarkdown = markdown + suffix;
+			try {
+				await writeFile(tmpPath, JSON.stringify(saved, null, 2) + "\n");
+				await writeFile(tmpMarkdown, renderNotebookMarkdown(saved));
+				// JSON is authoritative: an export failure must not commit a rejected metadata update.
+				await rename(tmpMarkdown, markdown);
+				await rename(tmpPath, target);
+				nb.updatedAt = updatedAt;
+			} finally {
+				await Promise.allSettled([unlink(tmpPath), unlink(tmpMarkdown)]);
+			}
 		});
 		this.saveChains.set(nb.id, next);
 		try {

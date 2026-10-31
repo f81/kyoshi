@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -56,6 +56,18 @@ export async function readConfig(kyoshiDir: string): Promise<KyoshiConfig> {
 		throw new Error(`Unsupported kyoshi config version in ${file}`);
 	}
 	return parsed as KyoshiConfig;
+}
+
+/** Rewrites the workspace's default model and thinking level, keeping every other config field. */
+export async function writeAgentDefaults(
+	kyoshiDir: string,
+	defaults: { model: string | null; thinking: string },
+): Promise<void> {
+	const config = { ...(await readConfig(kyoshiDir)), model: defaults.model, thinking: defaults.thinking };
+	const file = configPath(kyoshiDir);
+	const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+	await writeFile(tmp, JSON.stringify(config, null, 2) + "\n");
+	await rename(tmp, file);
 }
 
 export async function initWorkspace(dir: string): Promise<InitResult> {

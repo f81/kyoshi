@@ -55,6 +55,8 @@ export async function openSource(root: string, relPath: string): Promise<BunFile
 		return null;
 	}
 	if (abs !== realRoot && !abs.startsWith(realRoot + path.sep)) return null;
+	// An innocent-looking symlink must not bypass the hidden-file boundary.
+	if (path.relative(realRoot, abs).split(path.sep).some((segment) => segment.startsWith("."))) return null;
 	const info = await stat(abs).catch(() => null);
 	if (!info?.isFile()) return null;
 	return Bun.file(abs);

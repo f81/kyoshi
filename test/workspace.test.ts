@@ -91,10 +91,12 @@ describe("sources guard", () => {
 			await mkdir(path.join(root, ".kyoshi"), { recursive: true });
 			await writeFile(path.join(root, ".kyoshi", "config.json"), "{}");
 			await symlink(path.join(outside, "x"), path.join(root, "leak.md"));
+			await symlink(path.join(root, ".kyoshi", "config.json"), path.join(root, "visible-config.json"));
 
 			expect(await openSource(root, "../x")).toBeNull();
 			expect(await openSource(root, ".kyoshi/config.json")).toBeNull();
 			expect(await openSource(root, "leak.md")).toBeNull();
+			expect(await openSource(root, "visible-config.json")).toBeNull();
 			expect(await openSource(root, "missing.md")).toBeNull();
 
 			await writeFile(path.join(root, "notes.md"), "# hi");

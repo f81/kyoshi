@@ -51,6 +51,7 @@ async function runOnce(root: string, sessionDir: string): Promise<RpcFrame[]> {
 	const omp = new OmpProcess({
 		root,
 		sessionDir,
+		teachingMode: "standard",
 		hostTools: TOOL_DEFS,
 		onFrame: (frame) => frames.push(frame),
 	});

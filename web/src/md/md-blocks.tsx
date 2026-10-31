@@ -314,7 +314,7 @@ export function MathDisplay(props: ComponentProps<"span"> & ExtraProps) {
 // ─── /source/ citation links ─────────────────────────────────────────────────
 
 /** A citation link to a workspace source: href `/source/<path>` with an
- *  optional `#L<a>-L<b>` or `#page=<n>` fragment opens the right drawer via
+ *  optional `#L<a>-L<b>` or `#page=<n>` fragment opens the file preview pane via
  *  SourceOpenContext. Rendered as a button-styled link. Any other href is a
  *  plain external link. */
 export function MarkdownA(props: ComponentProps<"a"> & ExtraProps) {

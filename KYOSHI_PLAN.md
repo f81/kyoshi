@@ -182,11 +182,20 @@ omp --mode rpc --no-title --no-extensions --no-skills --no-rules --no-lsp
 **Framing:**
 - Decode stdout as UTF-8, split on `\n`, and `JSON.parse` each non-empty line.
 - Wait 20 s for `type:"ready"`. On timeout, throw `omp did not become ready: <stderr tail>`.
+- If `ready.supportedProtocolVersions` includes 2, send `{"type":"negotiate_protocol","protocolVersion":2}` first and reassemble `rpc_chunk` sequences (validated `chunkId`/`index`/`count`/`byteLength`, strict UTF-8). The model catalog exceeds v1's 1 MiB frame cap.
 - Then send these in order, awaiting each `response`:
   1. `{"type":"set_event_filter","events":null,"messageUpdates":"delta"}`
   2. `{"type":"open_session","sessionDir":"<same dir>"}`
   3. `{"type":"set_host_tools","tools":TOOL_DEFS}`
+- `TurnRunner` then re-applies the notebook's `agent` overrides (`set_model`, `set_thinking_level`, `set_fast_mode`). An override omp rejects is dropped from the notebook and logged, so a removed model never blocks startup.
 - Keep a ring buffer of the last 50 stderr lines.
+
+**Agent controls** (model / effort / fast tier, per notebook):
+- `GET /api/notebooks/:id/agent` → `AgentStatus` from `get_state` + `get_available_thinking_levels` (starts omp).
+- `GET /api/notebooks/:id/agent/models` → `{models:[{provider,id,name,efforts}]}` from `get_available_models`, cached per process.
+- `PATCH /api/notebooks/:id/agent {model?:{provider,id}, thinking?, fast?}` → applies in that order, validates `thinking` against the live model's levels (omp accepts unknown levels silently), saves `notebook.agent`, broadcasts `{type:"agent"}`. 409 while busy.
+- `POST /api/notebooks/:id/agent/default` → writes the live model (`provider/id`) and effort to `config.json` for future spawns.
+- After every turn the runner broadcasts fresh status (context usage) over SSE.
 
 **API:**
 - `send(cmd)`: auto-assigns `id: "k"+n`, resolves on the matching `response`, and rejects with `error` when `success:false`.
@@ -457,18 +466,21 @@ Return: for each relevant source, `path` + line range or page, a verbatim excerp
 - **Top bar:** fixed, 4rem tall, with the portfolio `.nav` + `.nav-fade` gradient mask.
   - Left: the workspace name as an uppercase section label.
   - Right: a theme toggle (lucide `Moon`/`Sun`, 17px, rotates `-12deg` on hover) that writes `localStorage.theme`.
-- **Left rail:** 16rem wide; becomes a toggle drawer below 1024px.
+- **Navigation pane:** starts at 16.5rem, with a resizable right divider (200–360px). Becomes a toggle drawer below 1024px.
   - A `NOTEBOOKS` label, then the list by `updatedAt` with a `+ New` text button. Double-click a name to rename it inline (calls PATCH).
   - An `OUTLINE` label, then the `extractOutline` items, indented by level, with prompt items muted and a thread-count badge on items that have threads.
   - The active item, tracked by an IntersectionObserver on the anchors, gets `var(--strong)` and a 1px underline bar.
   - Clicking an item runs `getElementById(anchor).scrollIntoView({behavior:"smooth", block:"start"})` and flashes the cell's background with `--hover-fill` for 800 ms.
-- **Center:** the notebook column at `max-width:48rem`, with the composer pinned to the bottom of the column.
-- **Right drawer:** 28rem wide, opened by `openSource`. Header: the path in a mono chip and a close button.
-  - `.md` files render through `Markdown`.
-  - Other text files show with line numbers, scrolled to and highlighting `#L<a>-L<b>`.
-  - `.pdf` files use `<iframe src="/api/sources/raw?path=…#page=n">`.
-  - Images use `<img>`.
-  - A `SOURCES` tab in the drawer lists `/api/sources`; clicking a file opens it.
+- **Workspace panes** (`WorkspacePanes.tsx`): a viewport-bounded grid for navigation, notebook, and optional file preview. Splitters redistribute actual layout space, so notebook text, header, and composer reflow rather than being covered. The notebook and preview scroll independently; notebook outline tracking and auto-scroll use the notebook scroll container.
+  - The notebook retains at least 360px in side-by-side mode. Preview starts at 480px, clamps to the available space, and returns that space to the notebook when closed. Pane sizes persist locally. Dividers support pointer/touch dragging, arrow keys in 32px steps, Home/End for bounds, and double-click to reset.
+  - Below 800px, notebook and preview stack vertically with a horizontal divider; vertical sizing is stored separately. Navigation stays accessible through the sidebar toggle.
+- **File preview pane:** opened by `openSource`, with a path chip, file-browser tab, and close button. It participates in the workspace grid rather than floating over the notebook.
+  - `.md` / `.markdown` and `.html` / `.htm` always open in **Preview**, even for `#L<a>-L<b>` citations. **Source** is an explicit choice; selecting it scrolls to and highlights cited lines. Line citations are not interpreted as rendered heading targets.
+  - Obsidian reading syntax: `[[Note|label]]`, heading/block links, relative Markdown links/images, `![[Note]]`, heading/block embeds, image dimensions, YAML properties, `==highlights==`, `%%comments%%`, tags, footnotes, and callouts with custom titles and `+` / `-` folding. Existing math, Mermaid, code highlighting, GFM tables and task lists remain available. Code/math syntax is not rewritten as note syntax.
+  - The workspace acts as the vault. Note resolution tries the current directory, vault paths, then an unambiguous basename. Missing/ambiguous notes and failed loads show errors rather than guessing. Note embeds stop at cycles or eight ancestry levels; only Markdown and images embed inline. Obsidian plugins/app runtime, backlinks/graph UI, and YAML alias-based note discovery are not provided.
+  - `.html` / `.htm` render as static documents in an opaque, script-disabled sandbox, also with Source access. Relative local CSS/images/fonts load through `/api/sources/assets/<path>`. Scripts, submissions, popups, nested documents, non-fragment navigation, and remote/root-relative resources are disabled. Raw HTML is served as a plain-text attachment; resource routes retain workspace containment and hidden-file protections.
+  - `.pdf` files use `<iframe src="/api/sources/raw?path=…#page=n">`; images use `<img>`. Other text stays line-numbered.
+  - A **Course files** tab lists `/api/sources`; clicking a file opens it.
 
 **Cells** (`web/src/cells/`):
 - **Shared frame:** each top-level cell is `<section id="cell-<id>">`, separated by 1px `--divider` rules.
@@ -483,6 +495,7 @@ Return: for each relevant source, `path` + line range or page, a verbatim excerp
 - **`QuestionCell`:** the prompt renders through `<Markdown>`.
   - **mcq:**
     - Options are card rows. Use radios when exactly one option is correct; otherwise checkboxes, with the label `Select all that apply`.
+    - Render option text through `<Markdown>` too, so inline/display LaTeX and Markdown formatting work before and after answering.
     - A `Check` button submits.
     - Once answered, mark the chosen rows correct or incorrect, mark the correct rows, and show the explanation as a callout card.
   - **short:**
@@ -556,7 +569,7 @@ Prerequisites:
    - Send the prompt `Teach me Bayes' theorem from my notes, then give me one multiple-choice, one short-answer and one free-response question.` Expect:
      - the activity line includes `read notes.md`;
      - a content cell with a `## ` heading and rendered `.katex-display`, with no raw `$$` left;
-     - a `/source/notes.md#L…` citation that opens the drawer with those lines highlighted;
+     - a `/source/notes.md#L…` citation that opens the rendered preview; selecting Source highlights the cited lines;
      - three question cells;
      - the outline shows the heading and three `Q ·` items;
      - the notebook title equals the start of the prompt.
