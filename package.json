@@ -1,28 +1,65 @@
 {
-	"name": "kyoshi",
+	"name": "@f81/kyoshi",
 	"version": "0.1.0",
-	"description": "Per-workspace notebook teacher on top of oh-my-pi",
-	"type": "module",
+	"description": "A local notebook teacher for any folder of course material, driven by your ACP coding agent",
+	"keywords": [
+		"acp",
+		"agent-client-protocol",
+		"bun",
+		"cli",
+		"education",
+		"katex",
+		"learning",
+		"notebook",
+		"teacher",
+		"tutor"
+	],
+	"homepage": "https://github.com/f81/kyoshi#readme",
+	"bugs": {
+		"url": "https://github.com/f81/kyoshi/issues"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/f81/kyoshi.git"
+	},
 	"license": "MIT",
+	"author": "Julian <julian@mob5.dev>",
+	"type": "module",
 	"bin": {
 		"kyoshi": "bin/kyoshi.ts"
 	},
 	"files": [
 		"bin",
 		"src",
-		"omp",
+		"prompts",
+		"agents.json",
 		"dist/web"
 	],
+	"engines": {
+		"bun": ">=1.2"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
 	"scripts": {
 		"dev:web": "vite --config web/vite.config.ts",
 		"build:web": "vite build --config web/vite.config.ts",
+		"typecheck": "tsc -p .",
 		"test": "bun test",
-		"prepublishOnly": "bun run build:web"
+		"prepack": "bun run build:web"
 	},
 	"dependencies": {
+		"@agentclientprotocol/sdk": "^2.4.0"
+	},
+	"devDependencies": {
 		"@streamdown/cjk": "^1.0.3",
 		"@streamdown/code": "^1.1.1",
 		"@streamdown/math": "^1.0.2",
+		"@tailwindcss/vite": "^4",
+		"@types/bun": "^1",
+		"@types/react": "^19",
+		"@types/react-dom": "^19",
+		"@vitejs/plugin-react": "^5",
 		"katex": "0.18.2",
 		"lucide-react": "^1.33.0",
 		"mdast-util-from-markdown": "2.0.3",
@@ -35,17 +72,10 @@
 		"react-dom": "^19.2.8",
 		"remark-breaks": "^4.0.0",
 		"streamdown": "^2.5.0",
-		"yaml": "^2.9.1"
-	},
-	"devDependencies": {
-		"@tailwindcss/vite": "^4",
-		"@types/bun": "^1",
-		"@types/react": "^19",
-		"@types/react-dom": "^19",
-		"@vitejs/plugin-react": "^5",
 		"tailwindcss": "^4",
 		"typescript": "^5",
-		"vite": "^7"
+		"vite": "^7",
+		"yaml": "^2.9.1"
 	},
 	"overrides": {
 		"katex": "$katex"

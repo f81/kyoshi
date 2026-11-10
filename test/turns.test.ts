@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { HostToolCall, HostToolResult, PromptOutcome, RpcAgentState, RpcFrame, RpcModel } from "../src/server/omp.ts";
+import type { HostToolCall, HostToolResult, PromptOutcome, RpcAgentState, RpcFrame, RpcModel } from "../src/server/agent.ts";
 import { NotebookStore } from "../src/server/store.ts";
 import { runHostTool } from "../src/server/tools.ts";
 import { TurnError, TurnRunner } from "../src/server/turns.ts";
@@ -11,8 +11,8 @@ import type { Cell, Notebook, ServerEvent, TeachingMode } from "../src/shared/ty
 
 const NON_EVENT_FRAMES = new Set(["ready", "response", "prompt_result", "host_tool_result"]);
 
-/** Fake OmpProcess: replays recorded frames into the runner and records prompt messages. */
-class FakeOmp {
+/** Fake agent: replays normalized frames into the runner and records prompt messages. */
+class FakeAgent {
 	dead = false;
 	messages: string[] = [];
 	aborted = false;
@@ -21,7 +21,7 @@ class FakeOmp {
 	private playDone = false;
 
 	constructor(
-		private readonly frames: RpcFrame[],
+		private frames: RpcFrame[],
 		private readonly box: { runner?: TurnRunner },
 	) {}
 
@@ -75,6 +75,11 @@ class FakeOmp {
 		return { enabled, active: enabled };
 	}
 
+	prepareTurn(frames: RpcFrame[]): void {
+		this.frames = frames;
+		this.playDone = false;
+	}
+
 	/** Feeds every frame in order: host calls go through runHostTool, the rest to onEvent. */
 	async play(): Promise<void> {
 		for (const frame of this.frames) {
@@ -96,22 +101,23 @@ class FakeOmp {
 	}
 }
 
-function makeRunner(notebook: Notebook, kyoshiDir: string, frames: RpcFrame[], store = new NotebookStore(kyoshiDir)): {
+function makeRunner(notebook: Notebook, kyoshiDir: string, frames: RpcFrame[], store = new NotebookStore(kyoshiDir), verifyMcq: NonNullable<ConstructorParameters<typeof TurnRunner>[0]["verifyMcq"]> = async () => ({ ok: true })): {
 	runner: TurnRunner;
-	box: { runner?: TurnRunner; omp?: FakeOmp; spawnedModes: TeachingMode[] };
+	box: { runner?: TurnRunner; connection?: FakeAgent; spawnedModes: TeachingMode[] };
 } {
-	const box: { runner?: TurnRunner; omp?: FakeOmp; spawnedModes: TeachingMode[] } = { spawnedModes: [] };
+	const box: { runner?: TurnRunner; connection?: FakeAgent; spawnedModes: TeachingMode[] } = { spawnedModes: [] };
 	const runner = new TurnRunner({
 		root: kyoshiDir,
 		kyoshiDir,
-		ompBin: "omp",
+		config: { agentCommand: "fake-agent acp" },
 		defaults: { model: null, thinking: "off" },
 		store,
 		notebook,
-		ompFactory: (_sessionDir, teachingMode) => {
+		verifyMcq,
+		agentFactory: (_sessionDir, teachingMode) => {
 			box.spawnedModes.push(teachingMode);
-			box.omp = new FakeOmp(frames, box);
-			return box.omp;
+			box.connection = new FakeAgent(frames, box);
+			return box.connection;
 		},
 	});
 	box.runner = runner;
@@ -172,7 +178,101 @@ afterEach(async () => {
 });
 
 describe("TurnRunner", () => {
-	test("replays a recorded omp turn into cells, content, and activity", async () => {
+	test("Stop during MCQ revision verification preserves the original even if the verifier later approves", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const original: Cell = { id: "c_mcq", turnId: "t_original", createdAt: notebook.createdAt, kind: "question", question: mcqQuestion("original") };
+		notebook.cells.push(original);
+		const entered = Promise.withResolvers<AbortSignal>();
+		const verdict = Promise.withResolvers<{ ok: true }>();
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store, async (_q, options) => {
+			entered.resolve(options.signal);
+			return verdict.promise;
+		});
+		const { turnId } = await runner.startPrompt({ text: "Clarify", parentId: original.id, quote: { cellId: original.id, text: "original" } });
+		expect(runner.reviseCell("original", "clarified").ok).toBe(true);
+		await box.connection!.play();
+		const signal = await entered.promise;
+		expect(runner.busy).toBe(true);
+		await runner.abort();
+		expect(signal.aborted).toBe(true);
+		verdict.resolve({ ok: true });
+		await awaitTurnEnd(runner);
+		expect(notebook.turns[turnId].status).toBe("aborted");
+		expect(notebook.cells).toEqual([original]);
+		expect((await store.loadNotebook(notebook.id))?.cells).toEqual([original]);
+	});
+
+	test("MCQ is unpublished until verified; rejection leaves no question in memory, SSE or storage", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const verdict = Promise.withResolvers<{ ok: true } | { ok: false; error: string }>();
+		let accept = false;
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store, async () => accept ? { ok: true } : verdict.promise);
+		await runner.startPrompt({ text: "Quiz me" });
+		const visible: Cell[] = [];
+		runner.subscribe((event) => { if (event.type === "cell") visible.push(event.cell); });
+		const call = { toolName: "pose_question", arguments: mcqQuestion("candidate") };
+		const pending = runHostTool(call, runner);
+		expect(notebook.cells.some((cell) => cell.kind === "question")).toBe(false);
+		expect(visible.some((cell) => cell.kind === "question")).toBe(false);
+		verdict.resolve({ ok: false, error: "Independent solution is 10; no option matches." });
+		expect((await pending).isError).toBe(true);
+		expect(notebook.cells.some((cell) => cell.kind === "question")).toBe(false);
+		expect((await store.loadNotebook(notebook.id))?.cells.some((cell) => cell.kind === "question")).toBe(false);
+		accept = true;
+		expect((await runHostTool(call, runner)).isError).not.toBe(true);
+		expect(notebook.cells.filter((cell) => cell.kind === "question")).toHaveLength(1);
+		expect(visible.filter((cell) => cell.kind === "question")).toHaveLength(1);
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+	});
+
+	test("stopping during verification prevents a late successful verdict from publishing", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const verdict = Promise.withResolvers<{ ok: true }>();
+		const entered = Promise.withResolvers<AbortSignal>();
+		const { runner } = makeRunner(notebook, kyoshiDir, [], store, async (_q, options) => {
+			entered.resolve(options.signal);
+			return verdict.promise;
+		});
+		await runner.startPrompt({ text: "Quiz me" });
+		const pending = runHostTool({ toolName: "pose_question", arguments: mcqQuestion("late") }, runner);
+		const signal = await entered.promise;
+		await runner.abort();
+		expect(signal.aborted).toBe(true);
+		verdict.resolve({ ok: true });
+		expect((await pending).isError).toBe(true);
+		await awaitTurnEnd(runner);
+		expect(notebook.cells.some((cell) => cell.kind === "question")).toBe(false);
+		expect((await store.loadNotebook(notebook.id))?.cells.some((cell) => cell.kind === "question")).toBe(false);
+	});
+
+	test("MCQ revision rejection preserves the original question and learner answer", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const original: Cell = { id: "c_mcq", turnId: "t_original", createdAt: notebook.createdAt, kind: "question", question: mcqQuestion("original"), response: { type: "mcq", selected: [1], correct: false, at: notebook.createdAt } };
+		notebook.cells.push(original);
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store, async (q) => {
+			expect(q.prompt).toBe("Question changed");
+			return { ok: false, error: "The explanation uses different givens." };
+		});
+		const { turnId } = await runner.startPrompt({ text: "Change the givens", parentId: original.id, quote: { cellId: original.id, text: "original" } });
+		expect(runner.reviseCell("original", "changed").ok).toBe(true);
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+		expect(notebook.cells).toEqual([original]);
+		expect(notebook.turns[turnId].status).toBe("error");
+		expect(notebook.turns[turnId].edit?.updated).toBeUndefined();
+		expect((await store.loadNotebook(notebook.id))?.cells).toEqual([original]);
+	});
+
+	test("replays a recorded agent turn into cells, content, and activity", async () => {
 		const kyoshiDir = await tempDir();
 		const store = new NotebookStore(kyoshiDir);
 		const notebook = await store.createNotebook();
@@ -184,7 +284,7 @@ describe("TurnRunner", () => {
 		runner.subscribe((ev) => events.push(ev));
 
 		await runner.startPrompt({ text: "Teach me Bayes' theorem" });
-		await (runner["omp"] as FakeOmp).play();
+		await (runner["connection"] as FakeAgent).play();
 		await awaitTurnEnd(runner);
 
 		// Title was auto-set from the prompt.
@@ -194,22 +294,23 @@ describe("TurnRunner", () => {
 		expect(turn.status).toBe("completed");
 		expect(turn.kind).toBe("prompt");
 
-		// Exactly one prompt cell, then the posed question, then the streamed content.
+		// Question-first agents still get to write their one substantive reply, placed above the question.
 		const kinds = notebook.cells.map((c) => c.kind);
-		expect(kinds).toEqual(["prompt", "question", "content"]);
-
+		expect(kinds).toEqual(["prompt", "content", "question"]);
 		const deltas = frames
 			.filter((f) => f.type === "message_update")
 			.map((f) => f.assistantMessageEvent)
-			.filter((ev) => typeof ev === "object" && ev !== null && "type" in ev && ev.type === "text_delta")
-			.map((ev) => (ev as { delta: string }).delta)
+			.flatMap((ev) =>
+				typeof ev === "object" && ev !== null && "type" in ev && ev.type === "text_delta" &&
+				"delta" in ev && typeof ev.delta === "string" ? [ev.delta] : [],
+			)
 			.join("");
-		const content = notebook.cells[2] as Extract<Cell, { kind: "content" }>;
-		// The recorded assistant message_end on a non-empty cell appends a paragraph break.
+		const content = notebook.cells[1] as Extract<Cell, { kind: "content" }>;
 		expect(content.markdown).toBe(deltas + "\n\n");
 		expect(content.status).toBe("done");
 		expect(content.turnId).toBe(turn.id);
-		expect(notebook.cells[1].parentId).toBe(turn.parentId);
+
+		expect(notebook.cells[2].parentId).toBe(turn.parentId);
 
 		// One activity entry per recorded non-host tool_execution_start (read, read, write), all done.
 		expect(turn.activity.map((a) => a.tool)).toEqual(["read", "read", "write"]);
@@ -217,7 +318,7 @@ describe("TurnRunner", () => {
 		expect(turn.activity[0].label).toBe("read notes.md");
 
 		// The pose_question host call produced a question cell.
-		const q = notebook.cells[1] as Extract<Cell, { kind: "question" }>;
+		const q = notebook.cells[2] as Extract<Cell, { kind: "question" }>;
 		expect(q.question.type).toBe("short");
 		expect(q.response).toBeUndefined();
 
@@ -231,39 +332,418 @@ describe("TurnRunner", () => {
 		expect(reloaded?.cells.length).toBe(notebook.cells.length);
 	});
 
-	test("a mid-stream pose_question splits content cells", async () => {
+	test("MCQ feedback ends at its next question without a duplicate recap; the following reply still streams", async () => {
 		const kyoshiDir = await tempDir();
 		const store = new NotebookStore(kyoshiDir);
 		const notebook = await store.createNotebook();
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "host_tool_call", id: "h1", toolCallId: "tc1", toolName: "pose_question", arguments: mcqQuestion("first") },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		await runner.startPrompt({ text: "quiz me" });
+		const fake = box.connection!;
+		await fake.play();
+		await awaitTurnEnd(runner);
+		const first = notebook.cells[1];
+		fake.prepareTurn([
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Correct. Here is the next step." } },
+			{ type: "host_tool_call", id: "h2", toolCallId: "tc2", toolName: "pose_question", arguments: mcqQuestion("next") },
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Correct. Here is the next step again." } },
+			{ type: "message_end", message: { role: "assistant" } },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		await runner.answer(first.id, { type: "mcq", selected: [0] });
+		await fake.play();
+		await awaitTurnEnd(runner);
+
+		expect(Object.values(notebook.turns).filter((turn) => turn.kind === "answers")).toHaveLength(1);
+		expect(notebook.cells.map((c) => c.kind)).toEqual(["prompt", "question", "content", "question"]);
+		const content = notebook.cells[2] as Extract<Cell, { kind: "content" }>;
+		expect(content.markdown).toBe("Correct. Here is the next step.");
+		expect(content.status).toBe("done");
+		const reloaded = await store.loadNotebook(notebook.id);
+		expect(reloaded?.cells).toEqual(notebook.cells);
+		const markdown = await Bun.file(path.join(kyoshiDir, "notebooks", `${notebook.id}.md`)).text();
+		expect(markdown).not.toContain("next step again");
+
+		fake.prepareTurn([
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "A separate explanation." } },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		const { turnId } = await runner.startPrompt({ text: "Explain without another question" });
+		await fake.play();
+		await awaitTurnEnd(runner);
+		expect(notebook.cells.filter((cell) => cell.turnId === turnId && cell.kind === "content")).toEqual([
+			expect.objectContaining({ markdown: "A separate explanation.", status: "done" }),
+		]);
+	});
+
+	test("a lesson written after its question goes above it, a retried question is not posted twice, and the answer reads as the latest cell", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		let verifications = 0;
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "host_tool_call", id: "h1", toolCallId: "tc1", toolName: "pose_question", arguments: mcqQuestion("check") },
+			{ type: "host_tool_call", id: "h2", toolCallId: "tc2", toolName: "pose_question", arguments: mcqQuestion("check") },
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "## Step one\n\nThe lesson." } },
+			{ type: "message_end", message: { role: "assistant" } },
+			{ type: "prompt_result", status: "completed" },
+		], store, async () => {
+			verifications++;
+			return { ok: true };
+		});
+		await runner.startPrompt({ text: "teach me" });
+		const fake = box.connection!;
+		await fake.play();
+		await awaitTurnEnd(runner);
+
+		expect(notebook.cells.map((c) => c.kind)).toEqual(["prompt", "content", "question"]);
+		expect((notebook.cells[1] as Extract<Cell, { kind: "content" }>).markdown.trim()).toBe("## Step one\n\nThe lesson.");
+		expect(verifications).toBe(1);
+		expect((await store.loadNotebook(notebook.id))?.cells).toEqual(notebook.cells);
+
+		fake.prepareTurn([{ type: "prompt_result", status: "completed" }]);
+		await runner.answer(notebook.cells[2].id, { type: "mcq", selected: [0] });
+		await fake.play();
+		await awaitTurnEnd(runner);
+		expect(fake.messages.at(-1)).not.toContain("earlier in the notebook");
+	});
+
+	test("answering an earlier question places the reply in place, below it and above later cells", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "host_tool_call", id: "h1", toolCallId: "tc1", toolName: "pose_question", arguments: mcqQuestion("old") },
+			{ type: "prompt_result", status: "completed" },
+		], store);
+		await runner.startPrompt({ text: "quiz me" });
+		const fake = box.connection!;
+		await fake.play();
+		await awaitTurnEnd(runner);
+		const old = notebook.cells[1];
+		fake.prepareTurn([
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Later lesson." } },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		await runner.startPrompt({ text: "move on" });
+		await fake.play();
+		await awaitTurnEnd(runner);
+
+		// Mirror the web client: insert new cells after the event's predecessor.
+		const client = notebook.cells.map((c) => c.id);
+		runner.subscribe((ev) => {
+			if (ev.type !== "cell" || client.includes(ev.cell.id)) return;
+			const at = ev.after === null ? 0 : client.indexOf(ev.after!) + 1;
+			expect(at).toBeGreaterThan(0);
+			client.splice(at, 0, ev.cell.id);
+		});
+		fake.prepareTurn([
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Feedback on the old answer." } },
+			{ type: "host_tool_call", id: "h2", toolCallId: "tc2", toolName: "pose_question", arguments: mcqQuestion("retry") },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		await runner.answer(old.id, { type: "mcq", selected: [0] });
+		await fake.play();
+		await awaitTurnEnd(runner);
+
+		const text = (c: Cell) => c.kind === "content" ? c.markdown : c.kind === "question" ? c.question.prompt : c.kind === "prompt" ? c.text : c.kind;
+		const order = ["quiz me", "Question old", "Feedback on the old answer.", "Question retry", "move on", "Later lesson."];
+		expect(notebook.cells.map(text)).toEqual(order);
+		expect(client).toEqual(notebook.cells.map((c) => c.id));
+		expect(fake.messages.at(-1)).toContain("above 2 later cells");
+		expect((await store.loadNotebook(notebook.id))?.cells.map(text)).toEqual(order);
+	});
+
+	test("show_tensor_diagram adds a tensor cell between text cells; bad source is rejected with line errors", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const source = "X = input t d\nW = input d e\nY = einsum X W -> t e";
 		const frames: RpcFrame[] = [
-			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Hello " } },
-			{ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "hmm" } },
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Before " } },
 			{
 				type: "host_tool_call",
 				id: "h1",
 				toolCallId: "tc1",
-				toolName: "pose_question",
-				arguments: mcqQuestion("q"),
+				toolName: "show_tensor_diagram",
+				arguments: { title: "Linear layer", source, caption: "Contracts $d$." },
 			},
-			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "world" } },
-			{ type: "message_end", message: { role: "assistant" } },
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "after" } },
 			{ type: "prompt_result", status: "completed" },
 		];
-		const { runner } = makeRunner(notebook, kyoshiDir, frames);
-		await runner.startPrompt({ text: "go" });
-		await (runner["omp"] as FakeOmp).play();
+		const { runner } = makeRunner(notebook, kyoshiDir, frames, store);
+		await runner.startPrompt({ text: "draw it" });
+		await (runner["connection"] as FakeAgent).play();
 		await awaitTurnEnd(runner);
 
-		const kinds = notebook.cells.map((c) => c.kind);
-		expect(kinds).toEqual(["prompt", "content", "question", "content"]);
-		const [, c1, q, c2] = notebook.cells as [Cell, Cell, Cell, Cell];
-		expect((c1 as Extract<Cell, { kind: "content" }>).markdown).toBe("Hello ");
-		expect((c1 as Extract<Cell, { kind: "content" }>).status).toBe("done");
-		expect((q as Extract<Cell, { kind: "question" }>).question.prompt).toBe("Question q");
-		expect((c2 as Extract<Cell, { kind: "content" }>).markdown).toBe("world\n\n");
+		expect(notebook.cells.map((c) => c.kind)).toEqual(["prompt", "content", "tensor", "content"]);
+		const md = await Bun.file(path.join(kyoshiDir, "notebooks", `${notebook.id}.md`)).text();
+		expect(md).toContain("**Linear layer**\n\n```tensor\n" + source + "\n```\n\nContracts $d$.");
+
+		const bad = await runHostTool(
+			{ toolName: "show_tensor_diagram", arguments: { title: "Bad", source: "X = input t d\nY = einsum X Z -> t" } },
+			runner,
+		);
+		expect(bad.isError).toBe(true);
+		expect(bad.text).toContain("line 2: Z is not defined");
+
+		// Parses fine but would draw ~2700 px wide: rejected with a split hint, no cell.
+		const longChain = ["X0 = input t d", ...Array.from({ length: 30 }, (_, i) => `X${i + 1} = map "f" X${i}`)].join("\n");
+		const tooBig = await runHostTool({ toolName: "show_tensor_diagram", arguments: { title: "Long", source: longChain } }, runner);
+		expect(tooBig.isError).toBe(true);
+		expect(tooBig.text).toContain("too large");
+		expect(notebook.cells.filter((c) => c.kind === "tensor")).toHaveLength(1);
 	});
 
-	test("answering a full set sends exactly one answers turn; re-answering conflicts", async () => {
+	test("Ask revises an existing passage in place, persists and exports it, and never adds reply cells", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const before = "## Bayes\n\n" + "Keep this learner annotation.\n".repeat(100);
+		const passage = "The denominator normalizes the result.";
+		const replacement = "The denominator $P(B)$ counts all ways the evidence can occur, so the posterior probabilities sum to one.";
+		const target: Cell = {
+			id: "c_lesson", createdAt: notebook.createdAt, turnId: "t_original", kind: "content", status: "done",
+			markdown: before + passage + "\n\nKeep this final example.",
+		};
+		const other: Cell = { ...target, id: "c_other", markdown: "Unrelated learner notes." };
+		notebook.cells.push(target, other);
+		await store.saveNotebook(notebook);
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Do not append this reply." } },
+			{ type: "message_end", message: { role: "assistant" } },
+			{ type: "prompt_result", status: "completed" },
+		], store);
+		const events: string[] = [];
+		runner.subscribe((ev) => {
+			if (ev.type === "cell") events.push(`cell:${ev.cell.id}`);
+			if (ev.type === "turn") events.push(`turn:${ev.turn.status}`);
+		});
+		const request = "Why is the denominator there?";
+		const { turnId } = await runner.startPrompt({ text: request, parentId: target.id, quote: { cellId: target.id, text: passage } });
+		expect(notebook.turns[turnId].edit).toEqual({ cellId: target.id, quote: passage, request });
+		expect(notebook.turns[turnId].parentId).toBeUndefined();
+		expect(notebook.title).toBe("Untitled notebook");
+		expect(box.connection!.messages[0]).toContain(JSON.stringify(target.markdown));
+		expect(box.connection!.messages[0]).toContain(JSON.stringify(passage));
+		expect(box.connection!.messages[0]).toContain(JSON.stringify(request));
+		expect(await runHostTool({ toolName: "revise_cell", arguments: { oldText: passage, newText: replacement } }, runner)).not.toHaveProperty("isError", true);
+		for (const toolName of ["pose_question", "show_tensor_diagram", "grade_response"]) {
+			expect((await runHostTool({ toolName, arguments: {} }, runner)).isError).toBe(true);
+		}
+		expect(notebook.cells).toEqual([target, other]);
+		expect((await store.loadNotebook(notebook.id))?.cells).toEqual([target, other]);
+		expect(events.filter((event) => event.startsWith("cell:"))).toEqual([]);
+		const commitGate = pauseNextSave(store);
+		await box.connection!.play();
+		await commitGate.entered;
+		expect(notebook.cells).toEqual([target, other]);
+		expect(notebook.turns[turnId].edit?.updated).toBeUndefined();
+		expect(runner.busy).toBe(true);
+		commitGate.release();
+		await awaitTurnEnd(runner);
+
+		const updated = { ...target, markdown: before + replacement + "\n\nKeep this final example." };
+		expect(notebook.cells).toEqual([updated, other]);
+		expect(notebook.cells[0].turnId).toBe("t_original");
+		expect(notebook.turns[turnId].status).toBe("completed");
+		expect(notebook.turns[turnId].edit?.updated).toBe(true);
+		expect(events.slice(-2)).toEqual([`cell:${target.id}`, "turn:completed"]);
+		const reloaded = await store.loadNotebook(notebook.id);
+		expect(reloaded?.cells).toEqual([updated, other]);
+		expect(reloaded?.turns[turnId].edit?.updated).toBe(true);
+		const markdown = await readFile(path.join(kyoshiDir, "notebooks", `${notebook.id}.md`), "utf8");
+		expect(markdown).toContain(updated.markdown);
+		expect(markdown).not.toContain(passage);
+		expect(markdown).not.toContain("Thread");
+		expect(markdown).not.toContain(request);
+		expect(markdown).not.toContain("Do not append this reply.");
+	});
+
+	test("Ask changes only the editable field for prompts, answered questions, and tensor captions, including legacy thread cells", async () => {
+		const base = { id: "c_target", createdAt: "2026-01-01T00:00:00.000Z", turnId: "t_original", parentId: "c_root" };
+		const cases: { cell: Cell; oldText: string; newText: string; expected: Cell }[] = [
+			{
+				cell: { ...base, kind: "prompt", text: "Original request", quote: { cellId: "c_root", text: "Old quote" } },
+				oldText: "Original", newText: "Clarified",
+				expected: { ...base, kind: "prompt", text: "Clarified request", quote: { cellId: "c_root", text: "Old quote" } },
+			},
+			{
+				cell: { ...base, kind: "question", question: mcqQuestion("original"), response: { type: "mcq", selected: [1], correct: false, at: base.createdAt } },
+				oldText: "original", newText: "clarified",
+				expected: { ...base, kind: "question", question: mcqQuestion("clarified"), response: { type: "mcq", selected: [1], correct: false, at: base.createdAt } },
+			},
+			{
+				cell: { ...base, kind: "question", question: { type: "short", prompt: "Original question", answers: ["4"], tolerance: { abs: 0.01 }, log: "e", explanation: "Keep the explanation" }, response: { type: "short", input: "2+2", correct: true, at: base.createdAt } },
+				oldText: "Original", newText: "Clarified",
+				expected: { ...base, kind: "question", question: { type: "short", prompt: "Clarified question", answers: ["4"], tolerance: { abs: 0.01 }, log: "e", explanation: "Keep the explanation" }, response: { type: "short", input: "2+2", correct: true, at: base.createdAt } },
+			},
+			{
+				cell: { ...base, kind: "question", question: { type: "free", prompt: "Original question", rubric: "Keep the rubric", modelAnswer: "Keep the answer" }, response: { type: "free", text: "Learner reasoning", at: base.createdAt, feedback: { verdict: "partial", markdown: "Keep the feedback" } } },
+				oldText: "Original", newText: "Clarified",
+				expected: { ...base, kind: "question", question: { type: "free", prompt: "Clarified question", rubric: "Keep the rubric", modelAnswer: "Keep the answer" }, response: { type: "free", text: "Learner reasoning", at: base.createdAt, feedback: { verdict: "partial", markdown: "Keep the feedback" } } },
+			},
+			{
+				cell: { ...base, kind: "tensor", title: "Original diagram", source: "X = input t d", caption: "Original caption" },
+				oldText: "Original", newText: "Clarified",
+				expected: { ...base, kind: "tensor", title: "Original diagram", source: "X = input t d", caption: "Clarified caption" },
+			},
+			{
+				cell: { ...base, kind: "tensor", title: "Diagram", source: "X = input t d" },
+				oldText: "", newText: "New caption",
+				expected: { ...base, kind: "tensor", title: "Diagram", source: "X = input t d", caption: "New caption" },
+			},
+		];
+		for (const { cell, oldText, newText, expected } of cases) {
+			const kyoshiDir = await tempDir();
+			const store = new NotebookStore(kyoshiDir);
+			const notebook = await store.createNotebook();
+			const root: Cell = { ...base, id: "c_root", parentId: undefined, kind: "content", status: "done", markdown: "Root stays unchanged" };
+			notebook.cells.push(root, cell);
+			const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
+			const { turnId } = await runner.startPrompt({ text: "Clarify this in place", parentId: root.id, quote: { cellId: cell.id, text: "" } });
+			expect(runner.reviseCell(oldText, newText)).toEqual({ ok: true });
+			await box.connection!.play();
+			await awaitTurnEnd(runner);
+			expect(notebook.cells).toEqual([root, expected]);
+			expect((await store.loadNotebook(notebook.id))?.cells).toEqual(JSON.parse(JSON.stringify([root, expected])));
+			expect(notebook.turns[turnId].edit).toEqual({ cellId: cell.id, request: "Clarify this in place", updated: true });
+		}
+	});
+
+	test("ambiguous, overlapping, missing, empty, malformed and no-op replacements keep the original and surface an error", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const target: Cell = { id: "c_target", createdAt: notebook.createdAt, turnId: "t_original", kind: "content", status: "done", markdown: "repeat repeat; aaa" };
+		notebook.cells.push(target);
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "This is not a revision." } },
+			{ type: "prompt_result", status: "completed" },
+		], store);
+		expect(runner.reviseCell("repeat", "changed").ok).toBe(false);
+		const { turnId } = await runner.startPrompt({ text: "Clarify", quote: { cellId: target.id, text: "repeat" } });
+		for (const oldText of ["repeat", "aa", "missing", ""]) {
+			expect((await runHostTool({ toolName: "revise_cell", arguments: { oldText, newText: "changed" } }, runner)).isError).toBe(true);
+		}
+		expect((await runHostTool({ toolName: "revise_cell", arguments: { oldText: "repeat repeat", newText: "repeat repeat" } }, runner)).isError).toBe(true);
+		expect((await runHostTool({ toolName: "revise_cell", arguments: { oldText: 2, newText: "changed" } }, runner)).isError).toBe(true);
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+		expect(notebook.cells).toEqual([target]);
+		expect(notebook.turns[turnId].status).toBe("error");
+		expect(notebook.turns[turnId].error).toContain("no changes");
+		expect(notebook.turns[turnId].edit?.updated).toBeUndefined();
+		expect((await store.loadNotebook(notebook.id))?.cells).toEqual([target]);
+		expect(await readFile(path.join(kyoshiDir, "notebooks", `${notebook.id}.md`), "utf8")).toContain(target.markdown);
+	});
+
+	test("staged replacements that cancel out become an unchanged-result error", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const target: Cell = { id: "c_target", createdAt: notebook.createdAt, turnId: "t_original", kind: "content", status: "done", markdown: "Original" };
+		notebook.cells.push(target);
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
+		const { turnId } = await runner.startPrompt({ text: "Clarify", quote: { cellId: target.id, text: "" } });
+		expect(runner.reviseCell("Original", "Changed")).toEqual({ ok: true });
+		expect(runner.reviseCell("Changed", "Original")).toEqual({ ok: true });
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+		expect(notebook.turns[turnId].status).toBe("error");
+		expect(notebook.turns[turnId].edit?.updated).toBeUndefined();
+		expect(notebook.cells).toEqual([target]);
+		expect((await store.loadNotebook(notebook.id))?.cells).toEqual([target]);
+	});
+
+	test("aborting after multiple staged replacements discards them and preserves the original cell and export", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const target: Cell = { id: "c_target", createdAt: notebook.createdAt, turnId: "t_original", kind: "content", status: "done", markdown: "Original learner text." };
+		notebook.cells.push(target);
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [], store);
+		const { turnId } = await runner.startPrompt({ text: "Clarify", quote: { cellId: target.id, text: "Original" } });
+		expect(runner.reviseCell("Original", "Intermediate")).toEqual({ ok: true });
+		expect(runner.reviseCell("Intermediate", "Revised")).toEqual({ ok: true });
+		expect(notebook.cells).toEqual([target]);
+		await runner.abort();
+		await awaitTurnEnd(runner);
+		expect(box.connection!.aborted).toBe(true);
+		expect(notebook.turns[turnId].status).toBe("aborted");
+		expect(notebook.turns[turnId].edit?.updated).toBeUndefined();
+		expect(notebook.cells).toEqual([target]);
+		expect((await store.loadNotebook(notebook.id))?.cells).toEqual([target]);
+		expect(await readFile(path.join(kyoshiDir, "notebooks", `${notebook.id}.md`), "utf8")).toContain(target.markdown);
+		expect(runner.reviseCell("Original", "Too late").ok).toBe(false);
+	});
+
+	test("a model failure after a staged revision preserves the original and its reported error", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const target: Cell = { id: "c_target", createdAt: notebook.createdAt, turnId: "t_original", kind: "content", status: "done", markdown: "Original" };
+		notebook.cells.push(target);
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "error", error: "model failed" }], store);
+		const { turnId } = await runner.startPrompt({ text: "Clarify", quote: { cellId: target.id, text: "" } });
+		expect(runner.reviseCell("Original", "Revised")).toEqual({ ok: true });
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+		expect(notebook.turns[turnId].status).toBe("error");
+		expect(notebook.turns[turnId].error).toBe("model failed");
+		expect(notebook.turns[turnId].edit?.updated).toBeUndefined();
+		expect(notebook.cells).toEqual([target]);
+		expect((await store.loadNotebook(notebook.id))?.cells).toEqual([target]);
+	});
+
+	test("a failed revision commit keeps the original live and on disk and publishes an error, not an updated cell", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const target: Cell = { id: "c_target", createdAt: notebook.createdAt, turnId: "t_original", kind: "content", status: "done", markdown: "Original" };
+		notebook.cells.push(target);
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
+		const { turnId } = await runner.startPrompt({ text: "Clarify", quote: { cellId: target.id, text: "" } });
+		expect(runner.reviseCell("Original", "Revised")).toEqual({ ok: true });
+		const events: ServerEvent[] = [];
+		runner.subscribe((event) => events.push(event));
+		const save = store.saveNotebook.bind(store);
+		store.saveNotebook = async () => {
+			store.saveNotebook = save;
+			throw new Error("disk full");
+		};
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+		expect(notebook.cells).toEqual([target]);
+		expect((await store.loadNotebook(notebook.id))?.cells).toEqual([target]);
+		expect(notebook.turns[turnId].status).toBe("error");
+		expect(notebook.turns[turnId].error).toContain("disk full");
+		expect(notebook.turns[turnId].edit?.updated).toBeUndefined();
+		expect(events.some((event) => event.type === "cell")).toBe(false);
+	});
+
+	test("parentId without a quote retains legacy thread behavior", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const root: Cell = { id: "c_root", createdAt: notebook.createdAt, turnId: "t_original", kind: "content", status: "done", markdown: "Earlier lesson" };
+		notebook.cells.push(root);
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Legacy reply" } },
+			{ type: "prompt_result", status: "completed" },
+		], store);
+		const { turnId } = await runner.startPrompt({ text: "Follow up", parentId: root.id });
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+		expect(notebook.turns[turnId].edit).toBeUndefined();
+		expect(notebook.cells.map((cell) => cell.kind)).toEqual(["content", "prompt", "content"]);
+		expect(notebook.cells.slice(1).every((cell) => cell.parentId === root.id)).toBe(true);
+		expect(notebook.cells[0]).toEqual(root);
+	});
+
+	test("each answer gets its own answers turn below its question; re-answering conflicts", async () => {
 		const kyoshiDir = await tempDir();
 		const store = new NotebookStore(kyoshiDir);
 		const notebook = await store.createNotebook();
@@ -280,7 +760,7 @@ describe("TurnRunner", () => {
 		];
 		const { runner, box } = makeRunner(notebook, kyoshiDir, frames);
 		await runner.startPrompt({ text: "quiz me" });
-		await (runner["omp"] as FakeOmp).play();
+		await (runner["connection"] as FakeAgent).play();
 		await awaitTurnEnd(runner);
 
 		const questions = notebook.cells.filter((c): c is Extract<Cell, { kind: "question" }> => c.kind === "question");
@@ -293,11 +773,24 @@ describe("TurnRunner", () => {
 			{ kind: "question" }
 		>;
 		expect(answered1.response?.type === "mcq" && answered1.response.correct).toBe(true);
+		// Feedback does not wait for the rest of the set.
+		await awaitTurnEnd(runner);
+		const fake = box.connection!;
+		expect(fake.messages.length).toBe(2);
+		expect(fake.messages[1]).toStartWith("[kyoshi] The learner answered a question.");
+		expect(fake.messages[1]).toContain(`Cell ${first}`);
+		expect(fake.messages[1]).not.toContain(`Cell ${second}`);
+		expect(fake.messages[1]).toContain("1 other question of this set is still unanswered");
+
 		const answered2 = (await runner.answer(second, { type: "short", input: "4" })) as Extract<
 			Cell,
 			{ kind: "question" }
 		>;
 		expect(answered2.response?.type === "short" && answered2.response.correct).toBe(true);
+		await awaitTurnEnd(runner);
+		expect(fake.messages.length).toBe(3);
+		expect(fake.messages[2]).toContain(`Cell ${second}`);
+		expect(fake.messages[2]).toContain("Then continue per your teaching mode");
 
 		// Answering an already-answered cell is a 409.
 		try {
@@ -308,22 +801,13 @@ describe("TurnRunner", () => {
 			expect((error as TurnError).status).toBe(409);
 			expect((error as TurnError).code).toBe("already_answered");
 		}
+		expect(fake.messages.length).toBe(3);
 
-		// Exactly one extra prompt: the [kyoshi] answers message naming both cells.
-		await awaitTurnEnd(runner);
-		const fake = box.omp!;
-		expect(fake.messages.length).toBe(2);
-		const answersMessage = fake.messages[1];
-		expect(answersMessage).toStartWith("[kyoshi] The learner answered your question set.");
-		expect(answersMessage).toContain(`Cell ${first}`);
-		expect(answersMessage).toContain(`Cell ${second}`);
-		expect(answersMessage).toContain(
-			"Give brief, targeted feedback on the mistakes (and confirm what was right in one line), then continue the lesson or offer next steps.",
-		);
-
-		const answersTurn = Object.values(notebook.turns).find((t) => t.kind === "answers");
-		expect(answersTurn?.status).toBe("completed");
-		expect(answersTurn?.parentId).toBe(questions[0].parentId);
+		const answersTurns = Object.values(notebook.turns).filter((t) => t.kind === "answers");
+		expect(answersTurns.map((t) => [t.after, t.status, t.parentId])).toEqual([
+			[first, "completed", questions[0].parentId],
+			[second, "completed", questions[1].parentId],
+		]);
 
 		// Unknown cells are 404.
 		try {
@@ -334,13 +818,40 @@ describe("TurnRunner", () => {
 		}
 	});
 
+	test("answers left waiting by the old whole-set rule are reported when the learner answers again", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const at = "2026-01-01T00:00:00.000Z";
+		notebook.turns.t_set = { id: "t_set", kind: "prompt", status: "completed", activity: [] };
+		notebook.turns.t_done = { id: "t_done", kind: "prompt", status: "completed", activity: [], answersReported: true };
+		const question = (id: string, turnId: string, answered: boolean): Cell => ({
+			id, createdAt: at, turnId, kind: "question", question: mcqQuestion(id),
+			...(answered ? { response: { type: "mcq", selected: [0], correct: true, at } } : {}),
+		});
+		notebook.cells.push(
+			question("c_reported", "t_done", true),
+			question("c_stuck", "t_set", true),
+			question("c_open", "t_set", false),
+		);
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
+		await runner.startPrompt({ text: "warm up" });
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+
+		await runner.answer("c_open", { type: "mcq", selected: [0] });
+		while (runner.busy) await awaitTurnEnd(runner);
+		expect(Object.values(notebook.turns).filter((t) => t.kind === "answers").map((t) => t.after)).toEqual(["c_stuck", "c_open"]);
+		expect(box.connection!.messages.slice(1).map((m) => m.match(/Cell (\S+)/)?.[1])).toEqual(["c_stuck", "c_open"]);
+	});
+
 	test("both mode transitions retain notebook history and the saved OMP conversation", async () => {
 		const kyoshiDir = await tempDir();
 		const store = new NotebookStore(kyoshiDir);
 		const notebook = await store.createNotebook();
 		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
 		await runner.startPrompt({ text: "Remember the earlier lesson" });
-		await box.omp!.play();
+		await box.connection!.play();
 		await awaitTurnEnd(runner);
 		const sessionDir = path.join(kyoshiDir, "sessions", notebook.id);
 		await mkdir(sessionDir, { recursive: true });
@@ -352,7 +863,7 @@ describe("TurnRunner", () => {
 
 		for (const teachingMode of ["adhd", "standard"] as const) {
 			const history = structuredClone({ cells: notebook.cells, turns: notebook.turns });
-			const previousProcess = box.omp!;
+			const previousProcess = box.connection!;
 			const meta = await runner.updateMetadata({ teachingMode });
 			expect(meta.teachingMode).toBe(teachingMode);
 			expect(previousProcess.dead).toBe(true);
@@ -362,8 +873,8 @@ describe("TurnRunner", () => {
 			expect((await store.loadNotebook(notebook.id))?.teachingMode).toBe(teachingMode);
 			expect(events.at(-1)).toEqual({ type: "meta", meta });
 			await runner.startPrompt({ text: `Continue in ${teachingMode}` });
-			expect(box.omp).not.toBe(previousProcess);
-			await box.omp!.play();
+			expect(box.connection).not.toBe(previousProcess);
+			await box.connection!.play();
 			await awaitTurnEnd(runner);
 		}
 		expect(notebook.cells.filter((cell) => cell.kind === "prompt")).toHaveLength(3);
@@ -376,7 +887,7 @@ describe("TurnRunner", () => {
 		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
 		await runner.startPrompt({ text: "Keep this lesson" });
 		const gate = pauseNextSave(store);
-		await box.omp!.play();
+		await box.connection!.play();
 		await gate.entered;
 		const before = structuredClone(notebook);
 		try {
@@ -384,7 +895,7 @@ describe("TurnRunner", () => {
 				status: 409, code: "turn_running",
 			});
 			expect(notebook).toEqual(before);
-			expect(box.omp!.dead).toBe(false);
+			expect(box.connection!.dead).toBe(false);
 		} finally {
 			gate.release();
 		}
@@ -398,17 +909,17 @@ describe("TurnRunner", () => {
 		const notebook = await store.createNotebook();
 		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
 		await runner.startPrompt({ text: "Quiz" });
-		const questionId = runner.addQuestion(mcqQuestion("queued"));
+		const questionId = await runner.addQuestion(mcqQuestion("queued"));
 		const answersDone = Promise.withResolvers<void>();
 		runner.subscribe((event) => {
 			if (event.type === "turn" && event.turn.kind === "answers" && event.turn.status === "completed") answersDone.resolve();
 		});
 		await runner.answer(questionId, { type: "mcq", selected: [0] });
 		await expect(runner.updateMetadata({ teachingMode: "adhd" })).rejects.toMatchObject({ status: 409 });
-		await box.omp!.play();
+		await box.connection!.play();
 		await answersDone.promise;
 		await awaitTurnEnd(runner);
-		expect(box.omp!.messages).toHaveLength(2);
+		expect(box.connection!.messages).toHaveLength(2);
 		expect(Object.values(notebook.turns).filter((turn) => turn.kind === "answers")).toHaveLength(1);
 		const question = notebook.cells.find((cell) => cell.id === questionId);
 		expect(question?.kind === "question" && question.response?.type === "mcq" && question.response.correct).toBe(true);
@@ -421,8 +932,8 @@ describe("TurnRunner", () => {
 		const notebook = await store.createNotebook();
 		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store);
 		await runner.startPrompt({ text: "Quiz" });
-		const questionId = runner.addQuestion(mcqQuestion("saving"));
-		await box.omp!.play();
+		const questionId = await runner.addQuestion(mcqQuestion("saving"));
+		await box.connection!.play();
 		await awaitTurnEnd(runner);
 		const gate = pauseNextSave(store);
 		const answer = runner.answer(questionId, { type: "mcq", selected: [0] });
@@ -435,7 +946,7 @@ describe("TurnRunner", () => {
 		}
 		await answer;
 		await awaitTurnEnd(runner);
-		expect(box.omp!.messages).toHaveLength(2);
+		expect(box.connection!.messages).toHaveLength(2);
 	});
 
 	test("a failed metadata save publishes nothing and leaves persisted and live metadata unchanged", async () => {
@@ -478,11 +989,11 @@ describe("TurnRunner", () => {
 		expect(notebook.title).toBe("Renamed while committing");
 		expect(notebook.teachingMode).toBe("adhd");
 		await runner.startPrompt({ text: "Continue" });
-		await box.omp!.play();
+		await box.connection!.play();
 		await awaitTurnEnd(runner);
 	});
 
-	test("a status read during a mode commit starts omp with the committed prompt", async () => {
+	test("a status read during a mode commit starts the agent with the committed prompt", async () => {
 		const kyoshiDir = await tempDir();
 		const store = new NotebookStore(kyoshiDir);
 		const notebook = await store.createNotebook();

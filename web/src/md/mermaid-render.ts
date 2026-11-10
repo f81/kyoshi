@@ -25,12 +25,20 @@ function themeConfig(): MermaidConfig {
 	return { ...mermaidTheme, theme: dark ? "dark" : "default" };
 }
 
+/** Mermaid's only math delimiter is `$$…$$` (rendered with KaTeX, inline
+ *  within the label). The teacher writes inline math as `$…$` everywhere
+ *  else, so promote lone single-dollar pairs to mermaid's form; existing
+ *  `$$…$$` spans are left untouched. Pure. */
+export function normalizeMermaidMath(chart: string): string {
+	return chart.replace(/(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)/g, (_, tex: string) => `$$${tex}$$`);
+}
+
 /** Render one chart source to an svg string. The id is unique per call —
  *  mermaid caches rendered ids, and a repeated id across charts/renders
  *  returns the stale svg. */
 export async function renderMermaid(chart: string): Promise<string> {
 	mermaid.initialize(themeConfig());
 	const id = `ky-mermaid-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
-	const { svg } = await mermaid.render(id, chart);
+	const { svg } = await mermaid.render(id, normalizeMermaidMath(chart));
 	return svg;
 }

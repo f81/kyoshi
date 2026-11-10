@@ -1,7 +1,7 @@
 /** Shared ask-flow types and helpers. */
 import type { Cell, CellId } from "@shared/types";
 
-/** Composer anchor: replies become a thread under `parentId`. */
+/** A quoted ask revises that cell in place; parent-only anchors continue older threads. */
 export interface AskAnchor {
 	parentId: CellId;
 	quote?: { cellId: CellId; text: string };
@@ -17,8 +17,4 @@ export function rootIdOf(cell: Cell, byId: Map<CellId, Cell>): CellId {
 		current = parent;
 	}
 	return current.id;
-}
-
-export function clip(text: string, max: number): string {
-	return text.length > max ? text.slice(0, max) : text;
 }

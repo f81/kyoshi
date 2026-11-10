@@ -2,8 +2,10 @@ import { Children, createContext, createElement, isValidElement, useContext, use
 import type { ExtraProps } from "streamdown";
 import { listSources, sourceRawUrl } from "../api";
 import { useSourceOpen } from "../source-context";
+import { MentionLinkLabel, SourceMentionLink } from "../components/SourceMentions";
 import { Markdown, streamdownPlugins, type MarkdownProps } from "./Markdown";
 import { mdComponents } from "./md-blocks";
+import { sourceHrefPath } from "./mentions";
 import { decodeTarget, externalUrl, frontmatter, headingAnchor, makeSourceIndex, remarkObsidian, resolveTarget, selectEmbed, type SourceIndex } from "./obsidian";
 
 interface VaultState {
@@ -15,6 +17,10 @@ interface DocumentState extends VaultState {
 	ancestry: string[];
 }
 const DocumentContext = createContext<DocumentState>({ path: "", ancestry: [], index: null, error: null });
+// Mentions are linked before the Obsidian transform so their text (which may
+// contain `#`, `==`, `[`…) is inside an anchor and never re-tokenized as a
+// tag, highlight or wiki link. The preview then renders those links with the
+// workspace-root mention component instead of note-relative resolution.
 const previewPlugins = {
 	...streamdownPlugins,
 	cjk: streamdownPlugins.cjk ? {
@@ -58,7 +64,7 @@ function SourceLink(props: CustomProps) {
 	const { path, index, error } = useContext(DocumentContext);
 	const openSource = useSourceOpen();
 	const target = typeof props.target === "string" ? props.target : "";
-	const children = props.children as ReactNode;
+	const children = <MentionLinkLabel>{props.children as ReactNode}</MentionLinkLabel>;
 	const id = typeof props.id === "string" ? props.id : undefined;
 	const external = externalUrl(target);
 	if (external) return <a href={external} target="_blank" rel="noopener noreferrer">{children}</a>;
@@ -164,9 +170,22 @@ function SourceCallout(props: CustomProps) {
 const components: MarkdownProps["components"] = {
 	...mdComponents,
 	// The standard anchor handler also catches footnotes and raw safe HTML links.
-	a: ({ href, children, id }: ComponentProps<"a"> & ExtraProps) => <SourceLink target={href ?? ""} id={id}>{children}</SourceLink>,
+	a: ({ href, children, id }: ComponentProps<"a"> & ExtraProps) => {
+		// Picker references are workspace-root by construction; they must not
+		// go through note-relative resolution.
+		const mention = sourceHrefPath(href);
+		if (mention !== null) return <SourceMentionLink path={mention}>{children}</SourceMentionLink>;
+		return <SourceLink target={href ?? ""} id={id}>{children}</SourceLink>;
+	},
 	img: ({ src, alt }: ComponentProps<"img"> & ExtraProps) => <SourceImage target={typeof src === "string" ? src : ""} alt={alt ?? ""} />,
-	"obsidian-link": SourceLink,
+	"obsidian-link": (props: CustomProps) => {
+		// The Obsidian transform converts our mention links into this node;
+		// their `/source/<encoded>` target is already workspace-root.
+		const target = typeof props.target === "string" ? props.target : "";
+		const mention = sourceHrefPath(target);
+		if (mention !== null) return <SourceMentionLink path={mention}>{props.children as ReactNode}</SourceMentionLink>;
+		return <SourceLink {...props} />;
+	},
 	"obsidian-image": SourceImage,
 	"obsidian-embed": SourceEmbed,
 	"obsidian-callout": SourceCallout,

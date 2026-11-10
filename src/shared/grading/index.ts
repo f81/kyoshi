@@ -1,5 +1,6 @@
 import { MQ } from "./mq.js";
 import type { Question } from "../cells/question.ts";
+import { repairQuestionText } from "../cells/question.ts";
 
 export function gradeMcq(
 	q: { options: { correct: boolean }[] },
@@ -30,6 +31,22 @@ export interface QuestionArgs {
 
 const nonEmpty = (s: unknown): s is string => typeof s === "string" && s.trim().length > 0;
 
+/**
+ * A correct option that is clearly longer than every distractor can be picked
+ * without knowing the material. Flag it when the shortest correct option is at
+ * least 25% and 12 characters longer than the longest wrong one.
+ */
+function longestIsCorrectProblem(options: { text?: string; correct?: boolean }[]): string | undefined {
+	const right: number[] = [];
+	const wrong: number[] = [];
+	for (const o of options) (o.correct === true ? right : wrong).push((o.text ?? "").trim().length);
+	if (right.length === 0 || wrong.length === 0) return undefined;
+	const shortestRight = Math.min(...right);
+	const longestWrong = Math.max(...wrong);
+	if (shortestRight < longestWrong * 1.25 || shortestRight - longestWrong < 12) return undefined;
+	return `the correct option is clearly the longest (${shortestRight} vs at most ${longestWrong} characters), so it can be picked without knowing the material; trim it or give the distractors the same level of detail`;
+}
+
 export function validateQuestion(args: QuestionArgs): {
 	question?: Question;
 	problems: string[];
@@ -46,6 +63,10 @@ export function validateQuestion(args: QuestionArgs): {
 			problems.push("no option is marked correct");
 		}
 		if (!nonEmpty(args.explanation)) problems.push("explanation is required");
+		if (problems.length === 0) {
+			const lengthProblem = longestIsCorrectProblem(options);
+			if (lengthProblem) problems.push(lengthProblem);
+		}
 	} else if (args.type === "short") {
 		const answers = Array.isArray(args.answers) ? args.answers : [];
 		if (answers.length < 1) problems.push("short answer needs at least one key");
@@ -93,5 +114,6 @@ export function validateQuestion(args: QuestionArgs): {
 						rubric: args.rubric!,
 						modelAnswer: args.modelAnswer!,
 					};
+	repairQuestionText(question);
 	return { question, problems };
 }

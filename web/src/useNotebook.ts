@@ -1,17 +1,25 @@
 /** Live notebook state over the plan step 9 SSE stream. `snapshot` replaces
  * state; `cell` and `turn` upsert by id; `meta` updates notebook metadata;
  * `agent` replaces the live model/effort status (first read via GET, which
- * starts omp). Reconnection relies on EventSource's built-in retry (the
+ * starts the agent). Reconnection relies on EventSource's built-in retry (the
  * server resends a snapshot each time). */
 import { useEffect, useRef, useState } from "react";
 import type { AgentStatus, Cell, Notebook, NotebookMeta, ServerEvent, TeachingMode, Turn } from "@shared/types";
+import { AGENT_NOT_CONFIGURED } from "@shared/workspace-agent";
 import { getAgent, patchNotebook } from "./api";
 
-function upsertCellIn(cells: Cell[], cell: Cell): Cell[] {
+/** Replaces a known cell; inserts a new one after `after` (null = first),
+ * appending when no position is given or the predecessor is unknown. */
+function upsertCellIn(cells: Cell[], cell: Cell, after?: string | null): Cell[] {
 	const i = cells.findIndex((c) => c.id === cell.id);
-	if (i === -1) return [...cells, cell];
 	const next = cells.slice();
-	next[i] = cell;
+	if (i >= 0) next[i] = cell;
+	else if (after === null) next.unshift(cell);
+	else {
+		const prev = after === undefined ? -1 : cells.findIndex((c) => c.id === after);
+		if (prev < 0) next.push(cell);
+		else next.splice(prev + 1, 0, cell);
+	}
 	return next;
 }
 
@@ -24,6 +32,7 @@ export function useNotebook(id: string | null): {
 	agent: AgentStatus | null;
 	agentError: string | null;
 	setAgent: (agent: AgentStatus) => void;
+	refreshAgent: () => Promise<void>;
 } {
 	const [notebook, setNotebook] = useState<Notebook | null>(null);
 	const [modeSaving, setModeSaving] = useState(false);
@@ -33,6 +42,24 @@ export function useNotebook(id: string | null): {
 	const activeId = useRef(id);
 	const modeRequest = useRef<object | null>(null);
 	activeId.current = id;
+
+	const refreshAgent = async () => {
+		if (!id) return;
+		setAgentState(null);
+		setAgentError(null);
+		try {
+			const status = await getAgent(id);
+			if (activeId.current === id) setAgentState({ id, status });
+		} catch (error) {
+			if (activeId.current !== id) return;
+			setAgentState(null);
+			const code = error && typeof error === "object" && "error" in error && typeof error.error === "string" ? error.error : null;
+			const message = code === AGENT_NOT_CONFIGURED
+				? "no agent chosen yet. Pick one in workspace settings."
+				: code ?? "Couldn’t reach the agent.";
+			setAgentError({ id, message });
+		}
+	};
 
 	const upsertCell = (cell: Cell) => {
 		setNotebook((nb) => (nb?.id === id ? { ...nb, cells: upsertCellIn(nb.cells, cell) } : nb));
@@ -78,7 +105,7 @@ export function useNotebook(id: string | null): {
 				if (alive) setAgentState((prev) => (prev?.id === id ? prev : { id, status }));
 			},
 			(err: { error?: string }) => {
-				if (alive) setAgentError({ id, message: err?.error ?? "Couldn’t reach omp." });
+				if (alive) setAgentError({ id, message: err?.error ?? "Couldn’t reach the agent." });
 			},
 		);
 		const source = new EventSource(`/api/notebooks/${id}/events`);
@@ -96,7 +123,7 @@ export function useNotebook(id: string | null): {
 					break;
 				case "cell":
 					setNotebook((nb) =>
-						nb ? { ...nb, cells: upsertCellIn(nb.cells, event.cell) } : nb,
+						nb ? { ...nb, cells: upsertCellIn(nb.cells, event.cell, event.after) } : nb,
 					);
 					break;
 				case "turn": {
@@ -133,8 +160,12 @@ export function useNotebook(id: string | null): {
 		modeError: current ? modeError : null,
 		agent: agent?.id === id ? agent.status : null,
 		agentError: agentError?.id === id ? agentError.message : null,
+		refreshAgent,
 		setAgent: (status) => {
-			if (id) setAgentState({ id, status });
+			if (id) {
+				setAgentState({ id, status });
+				setAgentError(null);
+			}
 		},
 	};
 }

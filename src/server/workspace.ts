@@ -2,12 +2,15 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { AGENT_COMMAND_MAX_LENGTH } from "../shared/workspace-agent.ts";
 
 export interface KyoshiConfig {
 	version: 1;
 	model: string | null;
 	thinking: string;
 	port: number;
+	/** Command (plus arguments) that speaks ACP for this workspace; null until one is chosen. */
+	agentCommand: string | null;
 }
 
 export interface InitResult {
@@ -27,7 +30,26 @@ export interface LockResult {
 	url?: string;
 }
 
-const DEFAULT_CONFIG: KyoshiConfig = { version: 1, model: null, thinking: "medium", port: 4777 };
+const DEFAULT_CONFIG: KyoshiConfig = {
+	version: 1,
+	model: null,
+	thinking: "medium",
+	port: 4777,
+	agentCommand: null,
+};
+
+/** Validates an agent command: a non-empty, trimmed string of at most 4096
+ * characters without NUL bytes. Throws a message the UI can show. */
+export function normalizeAgentCommand(value: unknown): string {
+	if (typeof value !== "string") throw new Error("agentCommand must be a string");
+	const command = value.trim();
+	if (command.length === 0) throw new Error("agentCommand must not be empty");
+	if (command.length > AGENT_COMMAND_MAX_LENGTH) {
+		throw new Error(`agentCommand must be at most ${AGENT_COMMAND_MAX_LENGTH} characters`);
+	}
+	if (command.includes("\u0000")) throw new Error("agentCommand must not contain NUL characters");
+	return command;
+}
 
 function configPath(kyoshiDir: string): string {
 	return path.join(kyoshiDir, "config.json");
@@ -55,7 +77,47 @@ export async function readConfig(kyoshiDir: string): Promise<KyoshiConfig> {
 	) {
 		throw new Error(`Unsupported kyoshi config version in ${file}`);
 	}
-	return parsed as KyoshiConfig;
+	// A missing or null command means no agent has been chosen yet. A command that
+	// is present but malformed is a real error, reported against the file.
+	const stored = "agentCommand" in parsed ? parsed.agentCommand : null;
+	let agentCommand: string | null = null;
+	if (stored !== null && stored !== undefined) {
+		try {
+			agentCommand = normalizeAgentCommand(stored);
+		} catch (err) {
+			throw new Error(`Invalid agentCommand in ${file}: ${(err as Error).message}`);
+		}
+	}
+	// Version already checked; the remaining fields are the config boundary.
+	const config = parsed as Omit<KyoshiConfig, "agentCommand">;
+	return { ...config, agentCommand };
+}
+
+/** Writers queue per config file so concurrent read-modify-write cycles
+ * (defaults and the agent command) cannot lose each other's fields. */
+const writeQueues = new Map<string, Promise<void>>();
+
+async function writeConfigFile(kyoshiDir: string, config: KyoshiConfig): Promise<void> {
+	const file = configPath(kyoshiDir);
+	const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+	await writeFile(tmp, JSON.stringify(config, null, 2) + "\n");
+	await rename(tmp, file);
+}
+
+function writeConfig(kyoshiDir: string, mutate: (config: KyoshiConfig) => KyoshiConfig): Promise<void> {
+	const key = path.resolve(kyoshiDir);
+	const previous = writeQueues.get(key) ?? Promise.resolve();
+	const run = previous
+		.catch(() => {
+			// A failed earlier write must not block later ones.
+		})
+		.then(async () => {
+			await writeConfigFile(key, mutate(await readConfig(key)));
+		});
+	writeQueues.set(key, run);
+	return run.finally(() => {
+		if (writeQueues.get(key) === run) writeQueues.delete(key);
+	});
 }
 
 /** Rewrites the workspace's default model and thinking level, keeping every other config field. */
@@ -63,18 +125,28 @@ export async function writeAgentDefaults(
 	kyoshiDir: string,
 	defaults: { model: string | null; thinking: string },
 ): Promise<void> {
-	const config = { ...(await readConfig(kyoshiDir)), model: defaults.model, thinking: defaults.thinking };
-	const file = configPath(kyoshiDir);
-	const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-	await writeFile(tmp, JSON.stringify(config, null, 2) + "\n");
-	await rename(tmp, file);
+	await writeConfig(kyoshiDir, (config) => ({
+		...config,
+		model: defaults.model,
+		thinking: defaults.thinking,
+	}));
 }
 
-export async function initWorkspace(dir: string): Promise<InitResult> {
+/** Rewrites the workspace's agent command, keeping every other config field.
+ * `kyoshiDir` is the workspace's `.kyoshi` directory, like `writeAgentDefaults`. */
+export async function writeAgentCommand(kyoshiDir: string, command: string): Promise<void> {
+	const agentCommand = normalizeAgentCommand(command);
+	await writeConfig(kyoshiDir, (config) => ({ ...config, agentCommand }));
+}
+
+/** Creates `.kyoshi/` in `dir`. `agentCommand` is written into a new config, or replaces the
+ * command of an existing one; every other existing field is kept. */
+export async function initWorkspace(dir: string, agentCommand?: string): Promise<InitResult> {
 	const root = path.resolve(dir);
 	if (root === "/" || root === homedir()) {
 		return { status: "refused", root };
 	}
+	const command = agentCommand === undefined ? null : normalizeAgentCommand(agentCommand);
 	const kyoshiDir = path.join(root, ".kyoshi");
 	const status = existsSync(path.join(kyoshiDir, "config.json")) ? "exists" : "created";
 	await mkdir(path.join(kyoshiDir, "notebooks"), { recursive: true });
@@ -86,11 +158,12 @@ export async function initWorkspace(dir: string): Promise<InitResult> {
 		// already present
 	}
 	try {
-		await writeFile(configPath(kyoshiDir), JSON.stringify(DEFAULT_CONFIG, null, 2) + "\n", {
+		await writeFile(configPath(kyoshiDir), JSON.stringify({ ...DEFAULT_CONFIG, agentCommand: command }, null, 2) + "\n", {
 			flag: "wx",
 		});
 	} catch {
-		// never overwrite an existing config.json
+		// never overwrite an existing config.json; only its command changes on request
+		if (command !== null) await writeAgentCommand(kyoshiDir, command);
 	}
 	return { status, root, kyoshiDir };
 }

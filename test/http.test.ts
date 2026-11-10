@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AgentModel, AgentStatus, Cell, Notebook, NotebookMeta, ServerEvent } from "../src/shared/types.ts";
 import type { KyoshiServer } from "../src/server/http.ts";
 import { startServer } from "../src/server/http.ts";
 import { initWorkspace } from "../src/server/workspace.ts";
+import { AgentRegistry } from "../src/server/agent-registry.ts";
 
 let root: string;
 let outsideSources: string;
@@ -107,27 +108,23 @@ beforeAll(async () => {
 	await writeFile(path.join(root, "preview", "fonts", "course.woff2"), new Uint8Array([0x77, 0x4f, 0x46, 0x32]));
 	await writeFile(path.join(root, "preview", ".private", "secret.css"), "body { color: red; }");
 	await writeFile(path.join(root, "preview", "space # %.css"), "body { color: green; }");
+	await writeFile(path.join(root, "preview", "handout.pdf"), "%PDF-1.4\n%%EOF\n");
 	await symlink(outsideSources, path.join(root, "preview", "escape"));
 	await mkdir(path.join(root, ".kyoshi", "notebooks"), { recursive: true });
 
-	const fakeScript = path.resolve(import.meta.dir, "fixtures", "fake-omp.ts");
-	const fakeBin = path.join(root, ".kyoshi", "fake-omp.sh");
-	await writeFile(fakeBin, `#!/bin/sh\nexec bun "${fakeScript}"\n`);
-	await chmod(fakeBin, 0o755);
+	const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve(import.meta.dir, "fixtures", "fake-acp.ts"))}`;
 
 	server = await startServer({
 		root,
 		kyoshiDir: path.join(root, ".kyoshi"),
-		config: { model: null, thinking: "medium", port: 0 },
+		config: { agentCommand: command, model: null, thinking: "medium", port: 0 },
 		port: 0,
-		ompBin: fakeBin,
 	});
 	turnServer = await startServer({
 		root,
 		kyoshiDir: path.join(root, ".kyoshi"),
-		config: { model: null, thinking: "medium", port: 0 },
+		config: { agentCommand: command, model: null, thinking: "medium", port: 0 },
 		port: 0,
-		ompBin: fakeBin,
 	});
 });
 
@@ -291,6 +288,17 @@ test("raw HTML cannot become an application-origin document and SVG is sandboxed
 	}
 });
 
+test("raw PDF stays renderable in WebKit's viewer but unframeable cross-origin", async () => {
+	const pdf = await api(server, "/api/sources/raw?path=preview/handout.pdf");
+	expect(pdf.status).toBe(200);
+	expect(pdf.headers.get("content-type")).toBe("application/pdf");
+	expect(pdf.headers.get("x-content-type-options")).toBe("nosniff");
+	const csp = pdf.headers.get("content-security-policy")!;
+	// WebKit renders sandboxed PDF documents as a blank frame.
+	expect(csp).not.toContain("sandbox");
+	expect(csp).toContain("frame-ancestors 'self'");
+});
+
 test("path-shaped assets retain CSS-relative images and opaque-origin fonts", async () => {
 	const stylesheet = new URL(`http://127.0.0.1:${server.port}/api/sources/assets/preview/styles/course.css`);
 	const css = await fetch(stylesheet);
@@ -420,7 +428,8 @@ test("mcq answer grading round-trip via runner.addQuestion", async () => {
 	const createRes = await api(server, "/api/notebooks", { method: "POST" });
 	const nb = (await createRes.json()) as Notebook;
 	const runner = server.runner(nb.id);
-	const cellId = runner.addQuestion({
+	runner.verifyQuestion = async () => {};
+	const cellId = await runner.addQuestion({
 		type: "mcq",
 		prompt: "Which is right?",
 		options: [
@@ -447,7 +456,7 @@ test("mcq answer grading round-trip via runner.addQuestion", async () => {
 	});
 	expect(again.status).toBe(409);
 
-	const secondCell = runner.addQuestion({
+	const secondCell = await runner.addQuestion({
 		type: "mcq",
 		prompt: "Another",
 		options: [
@@ -469,15 +478,14 @@ test("mcq answer grading round-trip via runner.addQuestion", async () => {
 	expect(unknown.status).toBe(404);
 });
 
-test("agent model, effort and fast mode persist across omp restarts; stale choices are dropped", async () => {
+test("agent model, effort and fast mode persist across ACP restarts; stale choices are dropped", async () => {
 	const nb = (await (await api(server, "/api/notebooks", { method: "POST" })).json()) as Notebook;
 	const agentPath = `/api/notebooks/${nb.id}/agent`;
 
-	// The catalog arrives as v2 rpc_chunk frames and must be reassembled.
 	const models = (await (await api(server, `${agentPath}/models`)).json()) as { models: AgentModel[] };
 	expect(models.models).toEqual([
 		{ provider: "fake", id: "plain", name: "Plain", efforts: [] },
-		{ provider: "fake", id: "thinker", name: "Thinker", efforts: ["low", "high"] },
+		{ provider: "fake", id: "thinker", name: "Thinker", efforts: [] },
 	]);
 
 	const noEffort = await api(server, agentPath, { method: "PATCH", body: JSON.stringify({ thinking: "high" }) });
@@ -496,18 +504,118 @@ test("agent model, effort and fast mode persist across omp restarts; stale choic
 	const prefs = { model: { provider: "fake", id: "thinker" }, thinking: "high", fast: true };
 	expect((await switched.json()) as AgentStatus).toMatchObject({ model: { id: "thinker" }, thinking: "high", prefs });
 
-	// A fresh process starts on the workspace default and must get the overrides back.
-	server.runner(nb.id).killOmp();
+	// A reconnected agent must accept the notebook's saved overrides.
+	server.runner(nb.id).killAgent();
 	const restarted = (await (await api(server, agentPath)).json()) as AgentStatus;
 	expect(restarted).toMatchObject({ model: { id: "thinker" }, thinking: "high", fast: { enabled: true }, prefs });
 
 	// A model that left the catalog must not keep the notebook from starting.
 	const runner = server.runner(nb.id);
 	runner.notebook.agent = { model: { provider: "fake", id: "removed" }, thinking: "high" };
-	runner.killOmp();
+	runner.killAgent();
 	const recovered = (await (await api(server, agentPath)).json()) as AgentStatus;
 	expect(recovered.model?.id).toBe("plain");
 	expect(recovered.prefs).toEqual({});
 	const saved = (await (await api(server, `/api/notebooks/${nb.id}`)).json()) as Notebook;
 	expect(saved.agent).toEqual({});
+});
+
+test("workspace command changes persist, replace idle agents, and preserve notebook history", async () => {
+	const wsRoot = await mkdtemp(path.join(tmpdir(), "kyoshi-agent-settings-"));
+	await initWorkspace(wsRoot);
+	const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve(import.meta.dir, "fixtures", "fake-acp.ts"))}`;
+	const local = await startServer({ root: wsRoot, kyoshiDir: path.join(wsRoot, ".kyoshi"), config: { agentCommand: command, model: null, thinking: "off", port: 0 } });
+	try {
+		const otherSetting = await (await api(server, "/api/workspace/settings")).json();
+		const nb = await (await api(local, "/api/notebooks", { method: "POST" })).json() as Notebook;
+		await api(local, `/api/notebooks/${nb.id}/prompt`, { method: "POST", body: JSON.stringify({ text: "Explain vectors" }) });
+		const before = await waitTurnIdle(local, nb.id);
+		const changed = `${command} --alternate`;
+		const saved = await api(local, "/api/workspace/settings", { method: "PATCH", body: JSON.stringify({ agentCommand: changed }) });
+		expect(saved.status).toBe(200);
+		expect(await saved.json()).toEqual({ agentCommand: changed });
+		const config = JSON.parse(await readFile(path.join(wsRoot, ".kyoshi", "config.json"), "utf8"));
+		expect(config.agentCommand).toBe(changed);
+		expect(config.thinking).toBe("medium");
+		const status = await api(local, `/api/notebooks/${nb.id}/agent`);
+		expect(status.status).toBe(200);
+		const after = await (await api(local, `/api/notebooks/${nb.id}`)).json() as Notebook;
+		expect(after.cells).toEqual(before.cells);
+		expect(await (await api(server, "/api/workspace/settings")).json()).toEqual(otherSetting);
+		for (const agentCommand of ["", " ", 7, null, "bad\u0000command"]) {
+			const invalid = await api(local, "/api/workspace/settings", { method: "PATCH", body: JSON.stringify({ agentCommand }) });
+			expect(invalid.status).toBe(400);
+		}
+		expect(await (await api(local, "/api/workspace/settings")).json()).toEqual({ agentCommand: changed });
+		await writeFile(path.join(wsRoot, ".kyoshi", "HANG"), "1");
+		local.runner(nb.id).killAgent();
+		await api(local, `/api/notebooks/${nb.id}/prompt`, { method: "POST", body: JSON.stringify({ text: "Wait" }) });
+		const busy = await api(local, "/api/workspace/settings", { method: "PATCH", body: JSON.stringify({ agentCommand: command }) });
+		expect(busy.status).toBe(409);
+		expect(await (await api(local, "/api/workspace/settings")).json()).toEqual({ agentCommand: changed });
+		await api(local, `/api/notebooks/${nb.id}/abort`, { method: "POST" });
+		await waitTurnIdle(local, nb.id);
+	} finally {
+		local.shutdown();
+		await rm(wsRoot, { recursive: true, force: true });
+	}
+});
+
+test("a workspace without an agent rejects agent work until one is chosen from the ACP registry", async () => {
+	const wsRoot = await mkdtemp(path.join(tmpdir(), "kyoshi-no-agent-"));
+	await initWorkspace(wsRoot);
+	const fakeAgent = path.resolve(import.meta.dir, "fixtures", "fake-acp.ts");
+	const registryServer = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch: () => Response.json({
+			agents: [
+				{
+					id: "fake",
+					name: "Fake",
+					version: "1.0.0",
+					distribution: { binary: { "test-platform": { archive: "https://example.com/unused.zip", cmd: "./bun", args: [fakeAgent] } } },
+				},
+				{ id: "absent", name: "Absent", version: "1.0.0", distribution: { npx: { package: "absent@1.0.0", bin: "absent" } } },
+			],
+		}),
+	});
+	const registry = new AgentRegistry({
+		url: `http://127.0.0.1:${registryServer.port}/`,
+		which: (command) => (command === "bun" ? process.execPath : null),
+		platform: "test-platform",
+	});
+	const local = await startServer({ root: wsRoot, kyoshiDir: path.join(wsRoot, ".kyoshi"), config: { agentCommand: null, model: null, thinking: "off", port: 0 }, registry });
+	try {
+		expect(await (await api(local, "/api/workspace/settings")).json()).toEqual({ agentCommand: null });
+		const nb = await (await api(local, "/api/notebooks", { method: "POST" })).json() as Notebook;
+		const refused = await api(local, `/api/notebooks/${nb.id}/prompt`, { method: "POST", body: JSON.stringify({ text: "Teach me" }) });
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toEqual({ error: "agent_not_configured" });
+		const untouched = await (await api(local, `/api/notebooks/${nb.id}`)).json() as Notebook;
+		expect(untouched.cells).toEqual([]);
+		expect(untouched.turns).toEqual({});
+		expect((await api(local, `/api/notebooks/${nb.id}/agent`)).status).toBe(409);
+
+		const listed = await (await api(local, "/api/agents")).json() as { agents: { id: string; command: string | null }[] };
+		const expected = `bun ${fakeAgent}`;
+		expect(listed.agents.find((agent) => agent.id === "fake")).toMatchObject({ command: expected });
+		expect((await api(local, "/api/workspace/settings", { method: "PATCH", body: JSON.stringify({ agentId: 5 }) })).status).toBe(400);
+		expect((await api(local, "/api/workspace/settings", { method: "PATCH", body: JSON.stringify({ agentId: "nope" }) })).status).toBe(400);
+		const absent = await api(local, "/api/workspace/settings", { method: "PATCH", body: JSON.stringify({ agentId: "absent" }) });
+		expect(absent.status).toBe(400);
+		expect(await absent.json()).toEqual({ error: "Absent can't run here: absent is not installed." });
+		expect(JSON.parse(await readFile(path.join(wsRoot, ".kyoshi", "config.json"), "utf8")).agentCommand).toBeNull();
+		const chosen = await api(local, "/api/workspace/settings", { method: "PATCH", body: JSON.stringify({ agentId: "fake" }) });
+		expect(await chosen.json()).toEqual({ agentCommand: expected });
+		expect(JSON.parse(await readFile(path.join(wsRoot, ".kyoshi", "config.json"), "utf8")).agentCommand).toBe(expected);
+
+		expect((await api(local, `/api/notebooks/${nb.id}/prompt`, { method: "POST", body: JSON.stringify({ text: "Teach me" }) })).status).toBe(202);
+		const taught = await waitTurnIdle(local, nb.id);
+		expect(taught.cells.some((cell) => cell.kind === "content" && cell.markdown.includes("Hello from the fake teacher."))).toBe(true);
+	} finally {
+		local.shutdown();
+		registryServer.stop(true);
+		await rm(wsRoot, { recursive: true, force: true });
+	}
 });

@@ -16,5 +16,5 @@
 			"@shared/*": ["src/shared/*"]
 		}
 	},
-	"include": ["bin", "src", "web/src", "test", "omp"]
+	"include": ["bin", "src", "web/src", "test"]
 }

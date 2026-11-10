@@ -4,9 +4,10 @@ import { useEffect, useRef } from "react";
 import type { ContentCell } from "@shared/cells/content";
 import { Markdown } from "../../md/Markdown";
 import type { CellViewProps } from "../registry";
+import { CellNumber } from "../CellNumber";
 import "./content.css";
 
-export function ContentView({ cell, turnError }: CellViewProps<ContentCell>) {
+export function ContentView({ cell, number, turnError }: CellViewProps<ContentCell>) {
 	const ref = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {
@@ -20,6 +21,7 @@ export function ContentView({ cell, turnError }: CellViewProps<ContentCell>) {
 
 	return (
 		<div className="content-cell">
+			<CellNumber number={number} />
 			<div ref={ref} className="prose-k relative">
 				<Markdown>{cell.markdown}</Markdown>
 				{cell.status === "streaming" && <span className="stream-caret" />}

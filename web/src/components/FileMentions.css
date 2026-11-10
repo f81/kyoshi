@@ -1,0 +1,126 @@
+.composer-box {
+	position: relative;
+}
+
+.file-mentions {
+	position: absolute;
+	z-index: 30;
+	left: 0;
+	right: 0;
+	top: calc(100% + 0.5rem);
+	border: 1px solid var(--line-strong);
+	border-radius: 0.875rem;
+	background: var(--raise);
+	color: var(--strong);
+	box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.25);
+	overflow: hidden;
+}
+
+.composer-docked .file-mentions {
+	top: auto;
+	bottom: calc(100% + 0.5rem);
+}
+
+.file-mentions-heading {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 0.25rem 0.75rem;
+	padding: 0.625rem 0.875rem;
+	border-bottom: 1px solid var(--line);
+	font-size: 11px;
+	color: var(--mut);
+}
+
+.file-mentions-heading > :first-child {
+	font-weight: 600;
+	color: var(--mut2);
+}
+
+.file-mentions-list {
+	position: relative;
+	max-height: min(18rem, 35vh);
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	padding: 0.25rem;
+}
+
+.file-mentions-list:empty {
+	display: none;
+}
+
+.file-mention-option {
+	display: flex;
+	align-items: center;
+	gap: 0.625rem;
+	padding: 0.5rem 0.625rem;
+	border-radius: 0.5rem;
+	cursor: pointer;
+}
+
+/* The keyboard-active row must read instantly against its neighbours, so it
+ * inverts like the composer's send button rather than tinting. */
+.file-mention-option[aria-selected="true"] {
+	background: var(--strong);
+	color: var(--background);
+}
+.file-mention-option[aria-selected="true"] > svg {
+	color: inherit;
+	opacity: 0.8;
+}
+.file-mention-option[aria-selected="true"] .file-mention-name {
+	color: inherit;
+	font-weight: 600;
+}
+.file-mention-option[aria-selected="true"] .file-mention-directory {
+	color: inherit;
+	opacity: 0.7;
+}
+@media (forced-colors: active) {
+	.file-mention-option[aria-selected="true"] {
+		background: Highlight;
+		color: HighlightText;
+	}
+}
+
+.file-mention-option > svg {
+	flex: none;
+	color: var(--mut);
+}
+
+.file-mention-label {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+
+.file-mention-name,
+.file-mention-directory {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.file-mention-name {
+	font-size: 13px;
+	font-weight: 500;
+}
+
+.file-mention-directory {
+	font-size: 11px;
+	color: var(--mut);
+}
+
+.file-mentions-status {
+	padding: 0.5rem 0.875rem;
+	border-top: 1px solid var(--line);
+	font-size: 11px;
+	color: var(--mut);
+}
+
+.file-mentions-status button {
+	color: var(--strong);
+	text-decoration: underline;
+	cursor: pointer;
+}

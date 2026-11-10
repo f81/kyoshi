@@ -8,44 +8,48 @@ Every non-GET request needs an `Origin` whose host matches `Host`. `Host` must b
 |---|---|---|
 | GET | any non-`/api` path | static `dist/web`, SPA fallback to `index.html` |
 | GET | `/api/workspace` | `{root, name, notebooks}` |
+| GET/PATCH | `/api/workspace/settings` | `{agentCommand}` (`null` until chosen); PATCH `{agentCommand}` or `{agentId}` (listed agent already on PATH; Kyoshi never installs); atomically save and replace idle agents; 409 if workspace busy |
+| GET | `/api/agents` | `agents.json` agents with how each runs here (`RegistryAgent[]`); 502 when no list loads |
 | POST | `/api/notebooks` | create notebook → 201 |
 | GET | `/api/notebooks/:id` | load notebook |
-| PATCH | `/api/notebooks/:id` | `{title?, teachingMode?}` → `TurnRunner.updateMetadata` (mode change respawns omp on next prompt) |
-| DELETE | `/api/notebooks/:id` | 409 if busy; kills omp, removes json/md/session → 204 |
-| POST | `/api/notebooks/:id/prompt` | `{text, parentId?, quote?}` → `startPrompt` → 202 `{turnId}` |
+| PATCH | `/api/notebooks/:id` | `{title?, teachingMode?}` → `TurnRunner.updateMetadata` (mode change replaces the agent session) |
+| DELETE | `/api/notebooks/:id` | 409 if busy; kills agent, removes json/md/session record → 204 |
+| POST | `/api/notebooks/:id/prompt` | `{text, parentId?, quote?}` → `startPrompt` → 202 `{turnId}`; 409 `agent_not_configured` with no agent |
 | POST | `/api/notebooks/:id/abort` | abort running turn → 204 |
 | POST | `/api/notebooks/:id/cells/:cellId/response` | question answer → `TurnRunner.answer` → updated cell |
 | GET | `/api/notebooks/:id/events` | SSE: `snapshot`, then `ServerEvent`s, `: ping` every 15 s |
-| GET/PATCH | `/api/notebooks/:id/agent` | live omp status / `{model?, thinking?, fast?}` |
-| GET | `/api/notebooks/:id/agent/models` | omp model catalog |
+| GET/PATCH | `/api/notebooks/:id/agent` | live ACP status/capabilities / `{model?, thinking?, fast?}` |
+| GET | `/api/notebooks/:id/agent/models` | advertised agent model catalog |
 | POST | `/api/notebooks/:id/agent/default` | persist current model/effort to `.kyoshi/config.json` |
-| GET | `/api/sources` | course-file list (skips dotfiles, node_modules; max 5000) |
-| GET | `/api/sources/raw?path=` | raw file with sandbox CSP (HTML as text/plain attachment) |
+| GET | `/api/sources` | workspace file list `{path, size, modified}` (skips dotfiles, node_modules; max 5000) |
+| GET | `/api/sources/raw?path=` | raw file with sandbox CSP (HTML as text/plain attachment; PDF unsandboxed, see KYOSHI_PLAN.md) |
 | GET | `/api/sources/assets/<path>` | asset types only, for sandboxed HTML previews |
 
 ## ServerEvent (`src/shared/types.ts`)
 
 `snapshot{notebook}` · `cell{cell}` (upsert by id) · `turn{turn}` · `meta{meta}` · `agent{agent}`. The client reducer is `useNotebook.ts`; a new cell kind needs no new event — `cell` carries any `Cell`.
 
-## omp RPC (`src/server/omp.ts`)
+## ACP (`src/server/acp.ts`, `mcp.ts`, `mcp-bridge.ts`)
 
-Spawn: `omp --mode rpc --no-title --no-extensions --no-skills --no-rules --no-lsp --cwd <root> --session-dir <dir> --tools read,grep,glob,task,web_search --system-prompt <pkg>/omp/prompts/<teacher|teacher-adhd>.md -e <pkg> --approval-mode yolo [--model] [--thinking]`.
+Launch the workspace's `agentCommand` directly as quoted argv in the workspace root. Initialize ACP v1; load a matching saved session when supported or create one with Kyoshi's MCP stdio server. Session setup is bounded; loading replay cannot create duplicate cells. New sessions receive the selected teacher prompt and current notebook JSON. Text/tool updates normalize into the turn runner's events; model/thinking/fast controls map only advertised ACP config options.
 
-`start()` waits for `ready`, then sends `set_event_filter`, `open_session`, `set_host_tools` (from `TOOL_DEFS`). Frames: `response` → pending sends; `prompt_result`/`session_settled` → prompt outcome; `host_tool_call` → handler → `host_tool_result`; everything else → `TurnRunner.onFrame`. Idle-killed after 15 min.
+MCP stdio requests reach a bearer-protected loopback handler, then `runHostTool`. No notebook mutations outside an active uncancelled prompt. Cancel sends `session/cancel`; an agent that ignores it is killed after five seconds. Graceful close ends stdin with a bounded kill fallback. Session records include command and teaching mode so another provider cannot reuse the wrong conversation.
 
 ## Tests (`bun test`)
 
 | File | Covers |
 |---|---|
-| `workspace.test.ts` | init idempotence/refusals, `findWorkspace`, config errors, `openSource` guards |
+| `workspace.test.ts` | init idempotence/refusals, `--agent` seeding, `findWorkspace`, config errors, `openSource` guards |
+| `agent-registry.test.ts` | list parsing guards, PATH lookup (binary, `npx.bin`, `system`) vs not installed, manual entries, bundled-list fallback, platform availability |
 | `store.test.ts` | Markdown export shape (per kind via `cellModels`), json+md round trip, legacy defaults, malformed files, delete |
 | `outline.test.ts` | headings outside fences, thread exclusion, `threadCount` |
 | `grading.test.ts` | MQ grammar, `gradeMcq`/`gradeShort`, `validateQuestion` |
-| `examiner-schema.test.ts` | `omp/agents/examiner.md` output schema equals pose_question params |
+| `acp.test.ts` | real child stdio/MCP, capabilities, session replay, cancel/exit/auth, file containment, tool errors |
 | `obsidian.test.ts` | source-pane wikilinks/embeds/frontmatter |
-| `turns.test.ts` | `FakeOmp` replaying frames (incl. `host_tool_call`) into `TurnRunner`; content splitting; answers turn; mode-change races |
-| `http.test.ts` | guards, CRUD, SSE, sources/CSP, busy/abort/delete, mcq round trip, agent prefs |
+| `file-tree.test.ts` | file-finder tree: folders first, natural order, in-place expansion, sort keys |
+| `turns.test.ts` | `FakeAgent` replaying frames (incl. `host_tool_call`) into `TurnRunner`; content splitting; answers turn; mode-change races |
+| `http.test.ts` | guards, CRUD, SSE, sources/CSP, busy/abort/delete, mcq round trip, agent prefs, no-agent refusal + listed-agent choice |
 
-Fixtures: `fixtures/rpc-turn.jsonl` (recorded real turn), `fixtures/fake-omp.ts` (fake RPC binary used by http tests), `fixtures/capture.ts` (re-records the jsonl against real omp; implements `HostToolTarget` too).
+Fixtures: `fixtures/rpc-turn.jsonl` (historical normalized events), `fixtures/fake-acp.ts` (deterministic ACP/MCP agent for transport/HTTP tests), `fixtures/capture.ts` (records normalized events from a real configured ACP command).
 
 Test style: drive behavior through public entry points (`TurnRunner` with hand-written frames, `renderNotebookMarkdown`, `extractOutline`, HTTP). Don't pin wording or wiring.

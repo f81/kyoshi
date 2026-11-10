@@ -1,11 +1,11 @@
 ---
 name: kyoshi-codebase
-description: Map of the kyoshi repo (Bun CLI + HTTP server driving `omp --mode rpc`, React notebook web app). Read before changing anything in src/, web/, omp/ or test/ — covers data flow, where things live, commands, conventions, verification and gotchas.
+description: Map of Kyoshi (Bun CLI + HTTP server driving workspace-configured ACP agents, React notebook web app). Read before changing src/, web/, prompts/ or test/ — data flow, layout, conventions, verification and gotchas.
 ---
 
 # Kyoshi codebase
 
-Kyoshi is a global Bun/TS CLI (`kyoshi init`, `kyoshi serve`) that serves a per-workspace, notebook-style teacher web app. Each notebook drives one `omp --mode rpc` agent process over JSON lines. The spec is `KYOSHI_PLAN.md`; keep it in sync when behavior changes.
+Kyoshi is a global Bun/TS CLI (`kyoshi init`, `kyoshi serve`) serving a per-workspace notebook teacher. Each notebook drives one ACP stdio agent; the workspace's `.kyoshi/config.json` selects `agentCommand`. There is no default agent: it is `null` until chosen from Kyoshi's agent list (`agents.json`, fetched from the repo's `main` branch with the bundled copy as fallback) in the web app, with `kyoshi init --agent`, or as a custom command. Keep the code harness-neutral (no agent-specific defaults or names). The spec is `KYOSHI_PLAN.md`; keep it in sync when behavior changes.
 
 Building or changing a notebook cell kind → also read `skill://kyoshi-cells`.
 
@@ -15,14 +15,18 @@ Building or changing a notebook cell kind → also read `skill://kyoshi-cells`.
 bin/kyoshi.ts            CLI entry → src/cli/main.ts (init / serve / help)
 src/server/              Bun HTTP server (runs only under Bun)
   http.ts                routes, Host/Origin guards, SSE, static dist/web
-  turns.ts               TurnRunner: one per notebook; folds omp frames into cells, answers, saves, broadcasts
-  omp.ts                 OmpProcess: spawns omp, JSON-lines RPC, host-tool dispatch
+  turns.ts               TurnRunner: agent events into cells, answers, persistence, broadcasts
+  acp.ts                 AcpProcess: configured command, ACP sessions, model/config capabilities
+  agent-registry.ts      AgentRegistry: agents.json listing + the command each runs here (never installs)
+  agent.ts               normalized transport-independent events and host-tool types
+  mcp.ts, mcp-bridge.ts   protected loopback tool handler + ACP-launched stdio MCP bridge
   tools.ts               host tools the agent can call (pose_question, grade_response)
   store.ts               NotebookStore: .kyoshi/notebooks/<id>.json + Markdown export <id>.md
-  sources.ts             course-file listing / raw / assets for the preview pane
+  sources.ts             workspace file listing / raw / assets for the preview pane
   workspace.ts           .kyoshi/ init, config.json, server.lock
 src/shared/              browser-safe; imported by server AND web (alias @shared)
   types.ts               Notebook, Turn, Cell union, ServerEvent, AgentStatus…
+  workspace-agent.ts     agent setting constants, AGENT_NOT_CONFIGURED, settings/registry payload types
   cells/                 one module per cell kind (type + CellModel) + registry
   outline.ts             left-rail outline (delegates per kind to cellModels)
   grading/               gradeMcq, gradeShort, validateQuestion, mq.js (math answer grammar)
@@ -34,25 +38,23 @@ web/src/                 Vite + React 19 + Tailwind v4 app
   actions.tsx            NotebookActions context: ask, askSelection, respond, setAnchor
   ask.ts                 AskAnchor, rootIdOf
   cells/                 cell chrome + one folder per kind (view + css) + registry.ts
-  components/            Header, LeftRail, Composer, SourcePane, WorkspacePanes, EmptyState…
+  components/            Header, WorkspaceSettings, AgentControls, LeftRail, Composer, SourcePane, FileFinder…
   md/                    Markdown (Streamdown + KaTeX + shiki + mermaid), md-blocks, obsidian source renderer
   styles.css             design tokens, base, prose (.prose-k), shell, composer, panes
-omp/                     loaded into omp with `-e <pkg>`
-  prompts/teacher.md, teacher-adhd.md   system prompts (chosen by notebook.teachingMode)
-  agents/librarian.md, examiner.md      subagents (examiner output schema mirrors pose_question)
-test/                    bun test suites + fixtures (fake omp, recorded rpc-turn.jsonl)
+prompts/                 teacher.md / teacher-adhd.md, sent with new ACP sessions' first prompt
+test/                    bun suites + fixtures (fake ACP agent, historical normalized rpc-turn.jsonl)
 ```
 
-Workspace data (in the user's course folder, not this repo): `.kyoshi/config.json`, `.kyoshi/notebooks/<id>.json` (authoritative) + `<id>.md` (export, rewritten every save), `.kyoshi/sessions/<nbId>/` (omp session).
+Workspace data: `.kyoshi/config.json`, `.kyoshi/notebooks/<id>.json` (authoritative) + `<id>.md` (rewritten export), `.kyoshi/sessions/<nbId>/acp-session.json` (session identity). Agents own their transcripts. UI command changes close idle agents without a restart or cell loss; changing commands while any notebook is busy returns 409.
 
 ## Data flow: one learner prompt
 
 1. `Composer` → `postPrompt` (`web/src/api.ts`) → `POST /api/notebooks/:id/prompt` (`http.ts`).
-2. `TurnRunner.startPrompt` creates a `Turn{kind:"prompt"}` + prompt cell, saves, broadcasts `cell`/`turn`/`meta`, ensures omp, sends the text.
-3. `OmpProcess` (spawned with `--system-prompt omp/prompts/<mode>.md --tools read,grep,glob,task,web_search -e <pkg>`) streams frames; `TurnRunner.onFrame` folds them:
+2. `TurnRunner.startPrompt` creates a running turn and prompt cell (or stages an Ask revision), saves/broadcasts, ensures the configured agent, then sends the prompt.
+3. `AcpProcess` performs ACP initialization/session setup, exposes notebook tools as MCP, and normalizes streamed updates; `TurnRunner.onFrame` folds them:
    - `message_update`/`text_delta` → appends to the current streaming content cell (`dirty()` batches `cell` broadcasts every 50 ms, persist every 1 s).
    - `tool_execution_*` → `turn.activity` (the "Consulted N sources" line).
-   - `host_tool_call` → `runHostTool(call, turnRunner)` (`tools.ts`) → e.g. `addQuestion` creates a question cell and closes the streaming content cell so later text starts a new one.
+   - MCP `tools/call` → `runHostTool(call, turnRunner)` (`tools.ts`) → e.g. `addQuestion` creates a question cell and closes the streaming content cell.
 4. `finishTurn` settles statuses, drops empty content cells, saves, broadcasts.
 5. `GET /api/notebooks/:id/events` (SSE) sends a `snapshot`, then every `ServerEvent`; `useNotebook` upserts cells by id; `App` renders top-level cells in `CellFrame` and children in `Thread`.
 6. Answers: `respond` → `POST /cells/:cellId/response` → `TurnRunner.answer` grades, saves, broadcasts; when every question of the turn is answered, an `answers` turn sends the agent a `[kyoshi] The learner answered…` message.
@@ -79,7 +81,7 @@ After web changes: `bun run build:web` and reload the page — no server restart
 - CSS: plain CSS with design tokens (`var(--strong)`, `--mut`, `--line`, `--raise`, `--you-bg`, `--divider`…; `.dark` overrides on `<html>`). Colocate component CSS and import it from the component. Tailwind utilities are fine inline in JSX; no `@apply`. Light AND dark must both look right.
 - Markdown anywhere goes through `<Markdown>` (`web/src/md/Markdown.tsx`): `$…$` inline, `$$` on its own lines for display, ```` ```mermaid ```` fences render diagrams, `> [!note]` callouts, `/source/<path>#L1-L5` links open the preview pane.
 - Mutating server state: change the in-memory notebook, `await this.save()` (serialized through `saveChain`), then `broadcast(...)`. Never write the notebook file directly.
-- `TurnRunner.busy` covers more than a running turn (queued/pending answers, mode/agent changes); new mutations that race omp should respect it and return `TurnError(409, …)`.
+- `TurnRunner.busy` includes queued/pending answers and mode/agent changes; mutations that race the agent must respect it and return `TurnError(409, …)`.
 
 ## Verification (expected before calling work done)
 
@@ -95,4 +97,4 @@ After web changes: `bun run build:web` and reload the page — no server restart
 - `normalizeNotebook` (store.ts) backfills fields on legacy notebooks at every load boundary — add defaults there when you add a required notebook field.
 - `Markdown` rewrites single-line `$$x$$` to the multi-line form; Streamdown tables have an inline 300 px max-height overridden in styles.css.
 - Hitting `/events` or a runner for an unknown notebook id creates a fresh "Untitled notebook".
-- omp is spawned with `--no-skills --no-rules --no-extensions` except `-e <pkg>`: the teacher only knows what `omp/prompts/*.md`, `omp/agents/*.md` and host-tool descriptions tell it.
+- ACP has no portable system-prompt override: teaching instructions and notebook context go in the first prompt of a new session. The configured agent retains its own system rules/tools and runs with local user permissions; this is not a sandbox. Only advertised model/thinking/fast controls are shown.

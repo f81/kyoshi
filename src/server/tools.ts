@@ -1,7 +1,9 @@
 /** Host tool definitions and dispatch (step 6 of KYOSHI_PLAN.md). */
 import { validateQuestion, type QuestionArgs } from "../shared/grading/index.ts";
 import type { Question } from "../shared/cells/question.ts";
-import type { HostToolResult, RpcHostToolDefinition } from "./omp.ts";
+import { parseTensorDiagram, TENSOR_DIAGRAM_LIMITS, TENSOR_DIAGRAM_SYNTAX } from "../shared/tensor-diagram.ts";
+import { layoutTensorDiagram } from "../shared/tensor-layout.ts";
+import type { HostToolResult, RpcHostToolDefinition } from "./agent.ts";
 
 const POSE_QUESTION_PARAMETERS = {
 	type: "object",
@@ -49,7 +51,7 @@ export const TOOL_DEFS: RpcHostToolDefinition[] = [
 		name: "pose_question",
 		label: "Pose question",
 		description:
-			"Add a practice question cell to the notebook. The learner answers it in the UI; answers arrive in a later [kyoshi] message. Pose 1-5 questions per set, then end your turn.",
+			"Add a question cell to the notebook. The learner answers it in the UI; answers arrive in a later [kyoshi] message. While teaching, pose exactly one check after the step's explanation; a practice set may hold up to 5. Then end your turn. String values are rendered as Markdown: escape newlines exactly once (`\\n`) inside the JSON you write; never double-escape them.",
 		parameters: POSE_QUESTION_PARAMETERS,
 	},
 	{
@@ -67,10 +69,46 @@ export const TOOL_DEFS: RpcHostToolDefinition[] = [
 			required: ["cellId", "verdict", "feedback"],
 		},
 	},
+	{
+		name: "show_tensor_diagram",
+		label: "Show tensor diagram",
+		description:
+			"Add a tensor diagram cell: a left-to-right ribbon diagram of a model architecture or tensor program, where each tensor axis is a coloured tube around the data wire (Graphical einops style). Use it to show shapes flowing through layers (attention, MLPs, convolutions as einsums, reshapes, broadcasting). Invalid source returns line-numbered errors; fix them and call again.\n\n" +
+			TENSOR_DIAGRAM_SYNTAX,
+		parameters: {
+			type: "object",
+			properties: {
+				title: { type: "string", description: "Short diagram title." },
+				source: { type: "string", description: "Diagram source in the language above (newline-separated statements)." },
+				caption: { type: "string", description: "Optional Markdown caption; may use $math$." },
+			},
+			required: ["title", "source"],
+		},
+	},
+	{
+		name: "revise_cell",
+		label: "Revise cell",
+		description:
+			"During an Ask revision only, replace one unique exact oldText passage in the current target cell's editable source with newText. Use the full source supplied in the revision request; preserve unrelated text. Changes are staged until your turn completes successfully. Empty oldText is allowed only when that source is empty. Do not write a separate reply or create cells; end your turn after revising.",
+		parameters: {
+			type: "object",
+			properties: {
+				oldText: { type: "string", description: "An exact, unique passage in the current editable source." },
+				newText: { type: "string", description: "Replacement Markdown for that passage." },
+			},
+			required: ["oldText", "newText"],
+			additionalProperties: false,
+		},
+	},
 ];
 
 export interface HostToolTarget {
-	addQuestion(q: Question): string;
+	readonly editing: boolean;
+	/** Whether the running turn wrote prose before its question (later prose is dropped). */
+	readonly proseBeforeQuestion: boolean;
+	reviseCell(oldText: string, newText: string): { ok: true } | { ok: false; error: string };
+	addQuestion(q: Question): Promise<string>;
+	addTensorDiagram(diagram: { title: string; source: string; caption?: string }): string;
 	recordFeedback(
 		cellId: string,
 		verdict: "correct" | "partial" | "incorrect",
@@ -82,6 +120,19 @@ export async function runHostTool(
 	call: { toolName: string; arguments: unknown },
 	target: HostToolTarget,
 ): Promise<HostToolResult> {
+	if (target.editing && ["pose_question", "grade_response", "show_tensor_diagram"].includes(call.toolName)) {
+		return { text: "An Ask revision may only revise its existing target cell; creating cells or recording feedback is not allowed.", isError: true };
+	}
+	if (call.toolName === "revise_cell") {
+		const args = (call.arguments ?? {}) as { oldText?: unknown; newText?: unknown };
+		if (typeof args.oldText !== "string" || typeof args.newText !== "string") {
+			return { text: "Invalid revision: oldText and newText must be strings.", isError: true };
+		}
+		const result = target.reviseCell(args.oldText, args.newText);
+		return result.ok
+			? { text: "Revision staged for the existing cell. End your turn without a separate reply to commit it." }
+			: { text: result.error, isError: true };
+	}
 	if (call.toolName === "pose_question") {
 		const { question, problems } = validateQuestion(
 			(call.arguments ?? {}) as QuestionArgs,
@@ -92,8 +143,15 @@ export async function runHostTool(
 				isError: true,
 			};
 		}
-		const id = target.addQuestion(question);
-		return { text: `Question posed as cell ${id}.` };
+		try {
+			const id = await target.addQuestion(question);
+			if (!target.proseBeforeQuestion) {
+				return { text: `Question posed as cell ${id}; the learner sees it now. You wrote no text before it, so any text you write now is placed above the question: write the teaching or feedback the question follows from (no confirmation that you posted it), then end your turn once any remaining practice-set questions are posed.` };
+			}
+			return { text: `Question posed as cell ${id}; the learner sees it now. Unless you are posing more questions of a practice set, stop: end your turn without writing anything else — no confirmation that you posted it, no note on what comes next.` };
+		} catch (error) {
+			return { text: `Question not published: ${error instanceof Error ? error.message : String(error)}. Correct the entire question and try again, or use a short/free question.`, isError: true };
+		}
 	}
 	if (call.toolName === "grade_response") {
 		const args = (call.arguments ?? {}) as {
@@ -108,6 +166,29 @@ export async function runHostTool(
 		);
 		if (!result.ok) return { text: result.error, isError: true };
 		return { text: "Recorded." };
+	}
+	if (call.toolName === "show_tensor_diagram") {
+		const args = (call.arguments ?? {}) as { title?: unknown; source?: unknown; caption?: unknown };
+		if (typeof args.title !== "string" || !args.title.trim() || typeof args.source !== "string") {
+			return { text: "Invalid tensor diagram: title and source are required strings", isError: true };
+		}
+		const { program, errors } = parseTensorDiagram(args.source);
+		if (!program) return { text: `Invalid tensor diagram source:\n${errors.join("\n")}`, isError: true };
+		const { width, height } = layoutTensorDiagram(program);
+		const { maxWidth, maxHeight } = TENSOR_DIAGRAM_LIMITS;
+		if (width > maxWidth || height > maxHeight) {
+			const cause = [
+				width > maxWidth ? `${Math.round(width)} px wide (max ${maxWidth}): too many steps in a row or very long labels` : "",
+				height > maxHeight ? `${Math.round(height)} px tall (max ${maxHeight}): too many parallel branches or inputs` : "",
+			].filter(Boolean);
+			return {
+				text: `Tensor diagram too large to read: ${cause.join("; ")}. Split it into several show_tensor_diagram calls (one block or stage each), or merge repeated parallel paths into an axis (e.g. heads as an axis instead of one branch per head).`,
+				isError: true,
+			};
+		}
+		const caption = typeof args.caption === "string" && args.caption.trim() ? args.caption : undefined;
+		const id = target.addTensorDiagram({ title: args.title.trim(), source: args.source, ...(caption ? { caption } : {}) });
+		return { text: `Tensor diagram shown as cell ${id}.` };
 	}
 	return { text: `Unknown host tool ${call.toolName}`, isError: true };
 }

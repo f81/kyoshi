@@ -63,7 +63,7 @@ function PaneDivider({ label, controls, horizontal = false, trailing = false, va
 }
 
 /** One bounded workspace: splitters redistribute space, never cover another pane. */
-export function WorkspacePanes({ navigation, preview, children }: { navigation: ReactNode; preview: ReactNode | null; children: ReactNode }) {
+export function WorkspacePanes({ navigation, navigationCollapsed, preview, children }: { navigation: ReactNode; navigationCollapsed: boolean; preview: ReactNode | null; children: ReactNode }) {
 	const root = useRef<HTMLDivElement>(null);
 	const [bounds, setBounds] = useState({ width: window.innerWidth, height: window.innerHeight });
 	const [navigationWidth, setNavigationWidth] = usePaneSize("kyoshi.navigation-width", 264);
@@ -78,18 +78,21 @@ export function WorkspacePanes({ navigation, preview, children }: { navigation: 
 		return () => observer.disconnect();
 	}, []);
 	const stacked = bounds.width < 800;
-	const navigationVisible = bounds.width >= 1024;
+	const navigationDocked = bounds.width >= 1024;
+	const navigationVisible = navigationDocked && !navigationCollapsed;
 	const navigationMax = Math.min(360, bounds.width - 360 - (preview ? 280 : 0));
-	const navigationSize = navigationVisible ? Math.max(200, Math.min(navigationMax, navigationWidth)) : 0;
+	const navigationExpanded = Math.max(200, Math.min(navigationMax, navigationWidth));
+	const navigationSize = navigationVisible ? navigationExpanded : 0;
 	const previewMax = stacked ? bounds.height - Math.min(240, bounds.height * 0.45) : bounds.width - navigationSize - 360;
 	const previewMin = stacked ? Math.min(180, bounds.height * 0.4) : 280;
 	const previewSize = Math.max(previewMin, Math.min(previewMax, stacked ? previewHeight : previewWidth));
 	const style = {
 		"--navigation-width": `${navigationSize}px`,
+		"--navigation-expanded-width": `${navigationExpanded}px`,
 		"--preview-size": `${previewSize}px`,
 	} as CSSProperties;
-	return <div ref={root} className={`workspace-panes${preview ? " workspace-with-preview" : ""}${dragging ? " panes-resizing" : ""}`} style={style}>
-		<div className="navigation-pane" id="navigation-pane">
+	return <div ref={root} className={`workspace-panes${preview ? " workspace-with-preview" : ""}${dragging ? " panes-resizing" : ""}${navigationDocked && navigationCollapsed ? " navigation-collapsed" : ""}`} style={style}>
+		<div className="navigation-pane" id="navigation-pane" inert={navigationDocked && navigationCollapsed}>
 			{navigation}
 			{navigationVisible && <PaneDivider label="Resize navigation pane" controls="navigation-pane" value={navigationSize} min={200} max={navigationMax} reset={264} onChange={setNavigationWidth} onDrag={setDragging} />}
 		</div>

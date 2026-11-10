@@ -1,6 +1,6 @@
 /** A thread: cells with `parentId === root.id`, rendered under the root in
  * a container indented 1.5rem with a 1px --timeline-line left border. Same
- * cell components, no gutter numbers; footer "Reply in thread" button. */
+ * cell components, no cell numbers; footer "Reply in thread" button. */
 import type { Cell, Turn } from "@shared/types";
 import { CellContent } from "./CellFrame";
 import { ActivityLine } from "./ActivityLine";

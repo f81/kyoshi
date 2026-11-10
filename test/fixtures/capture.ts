@@ -1,36 +1,38 @@
 /**
- * Step 4 fixture: runs one real omp prompt in a temp workspace and writes
- * every stdout frame to test/fixtures/rpc-turn.jsonl (step 4 of KYOSHI_PLAN.md).
+ * Records a real ACP teaching turn as normalized notebook events for replay tests.
+ * Run with KYOSHI_AGENT_COMMAND set to the ACP agent to capture, e.g.
+ * `KYOSHI_AGENT_COMMAND="opencode acp" bun test/fixtures/capture.ts`.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { OmpProcess, type RpcFrame } from "../../src/server/omp.ts";
+import { AcpProcess } from "../../src/server/acp.ts";
+import { verifyMcq } from "../../src/server/mcq-verifier.ts";
+import type { RpcFrame } from "../../src/server/agent.ts";
 import { runHostTool, TOOL_DEFS, type HostToolTarget } from "../../src/server/tools.ts";
 import type { Question } from "../../src/shared/cells/question.ts";
 import { newId } from "../../src/shared/types.ts";
 
 const TIMEOUT_MS = 180_000;
-const TEACHER_WAIT_MS = 300_000;
-
-function isMissingTeacher(error: unknown): boolean {
-	const message = error instanceof Error ? error.message : String(error);
-	return message.includes("teacher.md");
+const COMMAND = process.env.KYOSHI_AGENT_COMMAND?.trim() ?? "";
+if (!COMMAND) {
+	console.error("Set KYOSHI_AGENT_COMMAND to the ACP agent command to capture.");
+	process.exit(1);
 }
 
-async function waitForTeacher(): Promise<void> {
-	const path = new URL("../../omp/prompts/teacher.md", import.meta.url).pathname;
-	const deadline = Date.now() + TEACHER_WAIT_MS;
-	while (Date.now() < deadline) {
-		if (await Bun.file(path).exists()) return;
-		await Bun.sleep(5_000);
-	}
-}
-
-function makeTarget(frames: RpcFrame[]): HostToolTarget {
+function makeTarget(frames: RpcFrame[], root: string): HostToolTarget {
 	const questions = new Map<string, Question>();
 	return {
-		addQuestion(q: Question): string {
+		editing: false,
+		proseBeforeQuestion: true,
+		reviseCell(): { ok: false; error: string } {
+			return { ok: false, error: "fixture has no edit target" };
+		},
+		async addQuestion(q: Question): Promise<string> {
+			if (q.type === "mcq") {
+				const result = await verifyMcq(q, { root, command: COMMAND, signal: AbortSignal.timeout(TIMEOUT_MS) });
+				if (!result.ok) throw new Error(result.error);
+			}
 			const id = newId("c_");
 			questions.set(id, q);
 			frames.push({
@@ -41,6 +43,9 @@ function makeTarget(frames: RpcFrame[]): HostToolTarget {
 			});
 			return id;
 		},
+		addTensorDiagram(): string {
+			return newId("c_");
+		},
 		recordFeedback(): { ok: false; error: string } {
 			return { ok: false, error: "fixture has no notebook" };
 		},
@@ -49,20 +54,21 @@ function makeTarget(frames: RpcFrame[]): HostToolTarget {
 
 async function runOnce(root: string, sessionDir: string): Promise<RpcFrame[]> {
 	const frames: RpcFrame[] = [];
-	const omp = new OmpProcess({
+	const agent = new AcpProcess({
 		root,
 		sessionDir,
+		command: COMMAND,
 		teachingMode: "standard",
 		hostTools: TOOL_DEFS,
 		onFrame: (frame) => frames.push(frame),
 	});
-	omp.onHostToolCall((call) => runHostTool(call, makeTarget(frames)));
-	await omp.start();
-	const prompt = omp.prompt(
+	agent.onHostToolCall((call) => runHostTool(call, makeTarget(frames, root)));
+	await agent.start();
+	const prompt = agent.prompt(
 		"Read notes.md, then teach me Bayes' theorem in one short section with one worked example. " +
 			"End with one short-answer practice question via pose_question.",
 	);
-	const timer = setTimeout(() => omp.abort(), TIMEOUT_MS);
+	const timer = setTimeout(() => agent.abort(), TIMEOUT_MS);
 	let outcome: { status: string; error?: string };
 	try {
 		outcome = await prompt;
@@ -70,7 +76,7 @@ async function runOnce(root: string, sessionDir: string): Promise<RpcFrame[]> {
 		clearTimeout(timer);
 	}
 	frames.push({ type: "notebook_event", event: "prompt_outcome", ...outcome });
-	omp.kill();
+	agent.kill();
 	return frames;
 }
 
@@ -96,25 +102,7 @@ try {
 	);
 	mkdirSync(join(root, ".kyoshi", "sessions"), { recursive: true });
 
-	if (!(await Bun.file(new URL("../../omp/prompts/teacher.md", import.meta.url).pathname).exists())) {
-		console.error("omp/prompts/teacher.md missing; waiting for sibling agent...");
-		await waitForTeacher();
-	}
-
-	let frames: RpcFrame[] | null = null;
-	let lastError: unknown = null;
-	for (let attempt = 0; attempt < 3 && frames === null; attempt++) {
-		if (attempt > 0) await Bun.sleep(20_000);
-		try {
-			frames = await runOnce(root, join(root, ".kyoshi", "sessions", "capture"));
-		} catch (error) {
-			lastError = error;
-			if (!isMissingTeacher(error)) throw error;
-			console.error(`attempt ${attempt + 1} failed (teacher prompt missing?), retrying...`);
-			await waitForTeacher();
-		}
-	}
-	if (frames === null) throw lastError;
+	const frames = await runOnce(root, join(root, ".kyoshi", "sessions", "capture"));
 
 	const out = new URL("rpc-turn.jsonl", import.meta.url).pathname;
 	writeFileSync(out, frames.map((frame) => JSON.stringify(frame)).join("\n") + "\n");

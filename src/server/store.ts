@@ -1,12 +1,16 @@
 import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { modelOf } from "../shared/cells/index.ts";
+import { repairQuestionCell } from "../shared/cells/question.ts";
 import type { Cell, Notebook, NotebookMeta } from "../shared/types.ts";
 import { newId } from "../shared/types.ts";
 
 /** Legacy notebooks acquire the same default at every loading boundary. */
 export function normalizeNotebook(nb: Notebook): Notebook {
 	nb.teachingMode ??= "standard";
+	for (const cell of nb.cells) {
+		if (cell.kind === "question") repairQuestionCell(cell);
+	}
 	return nb;
 }
 

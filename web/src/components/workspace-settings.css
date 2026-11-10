@@ -1,0 +1,291 @@
+/* Workspace agent settings dialog. Tokens come from styles.css; both themes
+ * share the same rules and differ only through the `--` variables (plus the
+ * overlay/ombre intensities tuned per theme). */
+.settings-backdrop {
+	position: fixed;
+	inset: 0;
+	z-index: 80;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 1rem;
+	background: rgba(0, 0, 0, 0.35);
+	backdrop-filter: blur(2px);
+	-webkit-backdrop-filter: blur(2px);
+}
+.dark .settings-backdrop {
+	background: rgba(0, 0, 0, 0.6);
+}
+.settings-panel {
+	width: min(34rem, 100%);
+	max-height: calc(100vh - 2rem);
+	overflow-y: auto;
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	padding: 1.1rem 1.25rem 1.25rem;
+	border: 1px solid var(--line-strong);
+	border-radius: 0.875rem;
+	background: var(--raise);
+	color: var(--strong);
+	box-shadow: 0 18px 50px rgba(0, 0, 0, 0.18);
+}
+.dark .settings-panel {
+	box-shadow: 0 18px 50px rgba(0, 0, 0, 0.5);
+}
+.settings-panel:focus {
+	outline: none;
+}
+.settings-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+	margin: -0.25rem -0.375rem 0 0;
+}
+.settings-title {
+	font-size: 14.5px;
+	font-weight: 600;
+	letter-spacing: -0.01em;
+	color: var(--strong);
+}
+.settings-close {
+	width: 1.75rem;
+	height: 1.75rem;
+}
+.settings-desc {
+	font-size: 12.5px;
+	line-height: 1.55;
+	color: var(--mut2);
+}
+.settings-scope {
+	display: block;
+	margin-top: 0.25rem;
+	color: var(--mut);
+}
+.settings-form {
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+}
+.settings-field {
+	display: flex;
+	flex-direction: column;
+	gap: 0.375rem;
+}
+.settings-label {
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--mut2);
+}
+.settings-input {
+	width: 100%;
+	padding: 0.45rem 0.6rem;
+	border: 1px solid var(--line-strong);
+	border-radius: 0.5rem;
+	background: var(--background);
+	color: var(--strong);
+	font-size: 12.5px;
+	line-height: 1.5;
+}
+.settings-input::placeholder {
+	color: var(--mut);
+}
+.settings-input:focus {
+	outline: none;
+	border-color: var(--focus);
+}
+.settings-input:disabled {
+	opacity: 0.6;
+}
+.settings-mono,
+.settings-command,
+.agent-option-command {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+.settings-current {
+	display: flex;
+	flex-direction: column;
+	gap: 0.3rem;
+}
+.settings-command {
+	padding: 0.35rem 0.55rem;
+	border-radius: 0.4rem;
+	background: var(--selected);
+	font-size: 12px;
+	color: var(--strong);
+	overflow-wrap: anywhere;
+}
+.settings-none {
+	font-size: 12.5px;
+	color: var(--mut2);
+}
+.settings-input-row {
+	display: flex;
+	gap: 0.5rem;
+}
+.settings-input-row .settings-input {
+	flex: 1;
+	min-width: 0;
+}
+.agent-registry {
+	display: flex;
+	flex-direction: column;
+	max-height: 16rem;
+	overflow-y: auto;
+	border: 1px solid var(--line);
+	border-radius: 0.5rem;
+}
+.agent-registry > li + li {
+	border-top: 1px solid var(--line);
+}
+.agent-registry-state {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+	min-height: 2.5rem;
+}
+.agent-option {
+	display: flex;
+	flex-direction: column;
+	gap: 0.15rem;
+	width: 100%;
+	padding: 0.5rem 0.65rem;
+	background: transparent;
+	color: var(--strong);
+	text-align: left;
+	cursor: pointer;
+	transition: background-color 0.15s;
+}
+.agent-option:hover:not(:disabled),
+.agent-option:focus-visible {
+	background: var(--hover-strong);
+	outline: none;
+}
+.agent-option[aria-pressed="true"] {
+	background: var(--selected);
+}
+.agent-option:disabled {
+	cursor: default;
+}
+.agent-option:disabled:not([aria-pressed="true"]) .agent-option-name {
+	color: var(--mut2);
+}
+.agent-option-head {
+	display: flex;
+	align-items: baseline;
+	gap: 0.4rem;
+	min-width: 0;
+}
+.agent-option-name {
+	font-size: 13px;
+	font-weight: 600;
+}
+.agent-option-version {
+	font-size: 11px;
+	color: var(--mut);
+	font-variant-numeric: tabular-nums;
+}
+.agent-option-badge {
+	margin-left: auto;
+	flex-shrink: 0;
+	padding: 0.05rem 0.45rem;
+	border: 1px solid var(--line);
+	border-radius: 9999px;
+	font-size: 10.5px;
+	font-weight: 500;
+	color: var(--mut2);
+	white-space: nowrap;
+}
+.agent-option-badge-current {
+	border-color: var(--strong);
+	color: var(--strong);
+}
+.agent-option-badge-ready {
+	border-color: rgba(21, 128, 61, 0.45);
+	color: #15803d;
+}
+.dark .agent-option-badge-ready {
+	border-color: rgba(74, 222, 128, 0.4);
+	color: #4ade80;
+}
+.agent-option-badge-off {
+	color: var(--mut);
+}
+.agent-option-desc {
+	font-size: 12px;
+	line-height: 1.45;
+	color: var(--mut2);
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+}
+.agent-option-command {
+	font-size: 11.5px;
+	color: var(--mut);
+	overflow-wrap: anywhere;
+}
+.settings-note {
+	font-size: 12px;
+	line-height: 1.5;
+	color: var(--mut);
+}
+.settings-warning {
+	padding: 0.5rem 0.625rem;
+	border-left: 2px solid #d97706;
+	border-radius: 0.25rem;
+	background: rgba(217, 119, 6, 0.07);
+	font-size: 12px;
+	line-height: 1.5;
+	color: var(--mut2);
+}
+.dark .settings-warning {
+	border-left-color: #fbbf24;
+	background: rgba(251, 191, 36, 0.08);
+}
+.settings-message {
+	font-size: 12px;
+	line-height: 1.5;
+	color: var(--mut2);
+}
+.settings-error {
+	color: #dc2626;
+}
+.dark .settings-error {
+	color: #f87171;
+}
+.settings-saved {
+	color: #15803d;
+}
+.dark .settings-saved {
+	color: #4ade80;
+}
+.settings-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 0.5rem;
+	margin-top: 0.125rem;
+}
+.settings-save {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 0.3rem 0.8rem;
+	border: 1px solid transparent;
+	border-radius: 0.5rem;
+	background: var(--strong);
+	color: var(--background);
+	font-size: 12px;
+	font-weight: 500;
+	cursor: pointer;
+	transition: opacity 0.15s;
+}
+.settings-save:hover:not(:disabled) {
+	opacity: 0.85;
+}
+.settings-save:disabled {
+	opacity: 0.35;
+	cursor: default;
+}

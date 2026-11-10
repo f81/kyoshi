@@ -99,6 +99,48 @@ describe("NotebookStore", () => {
 		}
 	});
 
+	test("load repairs doubly-escaped newlines in stored question cells", async () => {
+		const dir = await tmp();
+		try {
+			const store = new NotebookStore(dir);
+			const notebook = await store.createNotebook();
+			const now = new Date().toISOString();
+			const question = cell({
+				kind: "question",
+				question: {
+					type: "free",
+					prompt: "Explain:\\nwhy",
+					rubric: "r\\n\\nr2",
+					modelAnswer: "m\\n\\nm2",
+				},
+				response: {
+					type: "free",
+					text: "answer",
+					at: now,
+					feedback: { verdict: "correct", markdown: "Good.\\n\\nNext step" },
+				},
+			});
+			const raw: Notebook = {
+				...notebook,
+				title: "Escapes",
+				cells: [question],
+			};
+			await writeFile(path.join(dir, "notebooks", `${notebook.id}.json`), JSON.stringify(raw));
+			const loaded = (await store.loadNotebook(notebook.id))!;
+			const loadedQuestion = loaded.cells[0]!.kind === "question" ? loaded.cells[0]!.question : null;
+			expect(loadedQuestion).toEqual({
+				type: "free",
+				prompt: "Explain:\nwhy",
+				rubric: "r\n\nr2",
+				modelAnswer: "m\n\nm2",
+			});
+			const response = loaded.cells[0]!.kind === "question" ? loaded.cells[0]!.response : undefined;
+			expect(response?.type === "free" ? response.feedback?.markdown : null).toBe("Good.\n\nNext step");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("new and legacy notebooks default to standard, and both modes round-trip", async () => {
 		const dir = await tmp();
 		try {

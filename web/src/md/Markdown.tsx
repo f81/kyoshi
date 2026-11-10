@@ -10,6 +10,7 @@ import remarkBreaks from "remark-breaks";
 import { Streamdown, type PluginConfig } from "streamdown";
 import { transformMathDelimiters } from "@shared/math/math-delims";
 import { mdComponents } from "./md-blocks";
+import { linkSourceMentions, normalizeSourceCitations } from "./mentions";
 
 export type MarkdownProps = ComponentProps<typeof Streamdown>;
 
@@ -58,10 +59,11 @@ export const streamdownPlugins = {
 
 export const Markdown = memo(
 	({ className, children, ...props }: MarkdownProps) => {
-		// Legacy backslash delimiters are converted in a single linear scan;
-		// native dollar math passes through to Streamdown unchanged.
-		const content =
-			typeof children === "string" ? normalizeDisplayMath(transformMathDelimiters(children)) : children;
+		// Normalize legacy math first: escaping a filename's brackets before
+		// that pass would turn them into legacy display-math delimiters.
+		const content = typeof children === "string"
+			? linkSourceMentions(normalizeSourceCitations(normalizeDisplayMath(transformMathDelimiters(children))))
+			: children;
 
 		return (
 			<Streamdown

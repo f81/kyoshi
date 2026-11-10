@@ -1,7 +1,7 @@
 /** Practice question cell (mcq / short / free) posed by the examiner. */
 import type { CellBase } from "../types.ts";
 import type { CellModel } from "./index.ts";
-import { callout } from "./markdown.ts";
+import { callout, repairEscapedNewlines } from "./markdown.ts";
 
 export type Question =
 	| {
@@ -39,6 +39,30 @@ export interface QuestionCell extends CellBase {
 	kind: "question";
 	question: Question;
 	response?: QuestionResponse;
+}
+
+/** Repairs doubly-escaped newlines in the question's display text. Answer keys
+ * are left alone: they are graded literally, never rendered. */
+export function repairQuestionText(q: Question): void {
+	q.prompt = repairEscapedNewlines(q.prompt);
+	if (q.type === "mcq") {
+		for (const option of q.options) option.text = repairEscapedNewlines(option.text);
+		q.explanation = repairEscapedNewlines(q.explanation);
+	} else if (q.type === "short") {
+		q.explanation = repairEscapedNewlines(q.explanation);
+	} else {
+		q.rubric = repairEscapedNewlines(q.rubric);
+		q.modelAnswer = repairEscapedNewlines(q.modelAnswer);
+	}
+}
+
+/** Load-time repair for notebooks written before the tool path stopped
+ * leaking `\n` artifacts: text fields of the question and of its feedback. */
+export function repairQuestionCell(cell: QuestionCell): void {
+	repairQuestionText(cell.question);
+	if (cell.response?.type === "free" && cell.response.feedback) {
+		cell.response.feedback.markdown = repairEscapedNewlines(cell.response.feedback.markdown);
+	}
 }
 
 function responseSummary(cell: QuestionCell): string {

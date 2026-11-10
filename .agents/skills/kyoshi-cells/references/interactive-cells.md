@@ -11,7 +11,7 @@ QuestionView ──useNotebookActions().respond(cellId, payload)──▶ App.ts
             3. grade (gradeMcq / gradeShort; free stays ungraded), set cell.response
             4. pendingAnswers++ → await save() → broadcast({type:"cell"}) → pendingAnswers--
             5. checkAnswerBatch(turnId): all questions of that turn answered?
-                 → startAnswersTurn: Turn{kind:"answers"} + buildAnswersMessage → omp.prompt("[kyoshi] The learner answered…")
+                 → startAnswersTurn: Turn{kind:"answers"} + buildAnswersMessage → connection.prompt("[kyoshi] The learner answered…")
        ◀─ returns the updated cell → App upserts it (SSE also delivers the same cell)
 ```
 
@@ -32,7 +32,7 @@ Copy that shape; don't overload `/response` (it is question-specific).
 
 Not implemented; constraints from the current architecture:
 
-- Execution must happen in the server (Bun) — the web app is a static bundle. Spawn per-notebook interpreter processes from `TurnRunner` (like `OmpProcess`) and kill them in `killOmp`-style teardown and on notebook delete.
+- Execution must happen in the server (Bun) — the web app is a static bundle. Spawn per-notebook interpreter processes from `TurnRunner` (like `AcpProcess`) and stop them during notebook teardown/delete.
 - Outputs (`stdout`, `stderr`, rich `display_data` such as PNG/HTML) belong in the cell (`outputs[]`); keep payloads small — the whole notebook JSON is rewritten on each save and every `cell` event resends the full cell.
 - Run only on an explicit learner action (button), never automatically from agent output; the agent can *create* code cells via a host tool, the learner runs them.
 - HTML outputs must render sandboxed (see `web/src/components/SourceHtml.tsx` for the opaque sandbox pattern), never via `dangerouslySetInnerHTML`.
@@ -44,7 +44,7 @@ The answer payload union is written out in four places: `TurnRunner.answer`, `ap
 
 1. `src/shared/cells/question.ts`: add variants to `Question` and `QuestionResponse`; extend `questionModel.toMarkdown` and `responseSummary`.
 2. `src/shared/grading/index.ts`: `QuestionArgs`, `validateQuestion` (problems list + build the `Question`), and a grader if auto-graded. Watch for fields that don't get copied into the built question.
-3. Agent contract: `POSE_QUESTION_PARAMETERS` in `src/server/tools.ts` (enum + fields). Mirror the change in the `output` schema in `omp/agents/examiner.md`; `test/examiner-schema.test.ts` asserts they're equal. Describe the type in both teacher prompts.
+3. Agent contract: `POSE_QUESTION_PARAMETERS` in `src/server/tools.ts` (enum + fields) is exposed through MCP for every configured ACP agent. Describe the type in both teacher prompts.
 4. `TurnRunner.answer`: add a payload branch. `buildAnswersMessage`: add a summary line for the type.
 5. `web/src/cells/question/QuestionView.tsx`: add a `XBody` component, a branch in `QuestionView`, and the label in the `section-label` ternary. Put styles in `question.css`.
 6. Tests: `grading.test.ts` (validation + grading boundaries); `turns.test.ts` (answer → response + answers-turn message).

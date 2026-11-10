@@ -43,7 +43,7 @@ web/src/cells/registry.ts           cellViews registry (exhaustive over CellKind
 | `outline(cell)` | left-rail Contents (`outline.ts`) | entries `{ level, kind, text, anchor }` for top-level cells; may be `[]`. `anchor` must be an element id on the page: `cell-<id>` (the frame) or ids your view sets |
 | `numbered?` | export `## Q<n>` numbering | only question-like kinds |
 
-What you get for free from the chrome (`CellFrame`, `Thread`, `App`): the `<section id="cell-<id>">` frame, the `[n]` gutter, hover Ask/Copy toolbar, divider lines, thread rendering, SSE live updates (`cell` events upsert any `Cell`), persistence, and the activity line ("Consulted N sources") above a turn's first non-prompt cell.
+What you get for free from the chrome (`CellFrame`, `Thread`, `App`): the `<section id="cell-<id>">` frame, the `number` prop (top-level index, rendered by your view), hover Ask/Copy toolbar, divider lines, thread rendering, SSE live updates (`cell` events upsert any `Cell`), persistence, and the activity line ("Consulted N sources") above a turn's first non-prompt cell.
 
 ## Adding a kind — checklist
 
@@ -55,17 +55,17 @@ Fully worked, compiled and tested example (a `figure` cell created by a `show_fi
 4. **Outline kind** (if `outline` returns entries): add the string to `OutlineItem.kind` in `src/shared/outline.ts`; the rail gets class `kind-<kind>` for optional styling in `styles.css`.
 5. **View + CSS**: `web/src/cells/<kind>/XView.tsx` importing `./<kind>.css`; register `x: XView` in `web/src/cells/registry.ts`.
 6. **Creation path** — cells only exist if something creates them:
-   - Agent-created (usual): a host tool in `src/server/tools.ts` (`TOOL_DEFS` entry + `runHostTool` branch + `HostToolTarget` method) implemented on `TurnRunner` via `appendToolCell` (the worked example introduces it by refactoring `addQuestion`). Also implement the new `HostToolTarget` method in `test/fixtures/capture.ts`.
-   - Tell the teacher: one bullet in `omp/prompts/teacher.md` **and** `omp/prompts/teacher-adhd.md` saying when to use the tool. omp runs with `--no-skills`, so prompts + tool description are all it knows.
+   - Agent-created (usual): a host tool in `src/server/tools.ts` (`TOOL_DEFS` entry + `runHostTool` branch + `HostToolTarget` method) implemented on `TurnRunner` via `appendToolCell` (already extracted; `addQuestion` and `addTensorDiagram` use it — skip that refactor step of the worked example). Also implement the new `HostToolTarget` method in `test/fixtures/capture.ts`. Live reference: the `tensor` kind (`show_tensor_diagram`, source validated by a shared parser so the tool returns line-numbered errors).
+   - Tell the teacher: one bullet in `prompts/teacher.md` **and** `prompts/teacher-adhd.md` saying when to use the tool. These instructions accompany new ACP sessions; the tool description is advertised through MCP.
    - Learner-created or server-computed: a route in `http.ts` + `TurnRunner` method; see `references/interactive-cells.md`.
 7. **Interaction** (if the learner acts on the cell): `references/interactive-cells.md`.
-8. **Tests**: one `turns.test.ts` case feeding a `host_tool_call` frame through `FakeOmp` and asserting cell order + export text (example in the worked example). Add a `store.test.ts`/`outline.test.ts` case only if the export/outline logic has real branches.
+8. **Tests**: one `turns.test.ts` case feeding a `host_tool_call` frame through `FakeAgent` and asserting cell order + export text (example in the worked example). Add a `store.test.ts`/`outline.test.ts` case only if the export/outline logic has real branches.
 9. **Docs**: add the kind to the **Cells** section of `KYOSHI_PLAN.md`.
 10. **Verify**: `bunx tsc -p .`, `bun test`, `bun run build:web`, then serve a workspace containing a notebook with the new cell (hand-append one to a copy of a notebook JSON in a temp workspace if the agent path isn't wired yet) and screenshot light + dark.
 
 ## View rules
 
-- Signature: `export function XView({ cell, turnError }: CellViewProps<XCell>)`. `turnError` is set when the cell's turn failed; show it only if meaningful for your kind.
+- Signature: `export function XView({ cell, number, turnError }: CellViewProps<XCell>)`. `turnError` is set when the cell's turn failed; show it only if meaningful for your kind. `number` is the top-level `[n]` index (undefined in threads): render `<CellNumber number={number} />` (`web/src/cells/CellNumber.tsx`) as the first child of your `.section-label` so it floats to the top-right inside the cell.
 - Render Markdown/math through `<Markdown>` from `web/src/md/Markdown`, and wrap prose in `.prose-k` for notebook typography. Mermaid: pass a ```` ```mermaid ```` fence to `<Markdown>` to reuse light/dark theming (`web/src/md/mermaid-render.ts`), the copy-source corner and the error/retry fallback.
 - Start with a `.section-label` heading line (`"Practice · Multiple choice"`, `"Figure · …"`) to match existing kinds; card-like kinds use `border: 1px solid var(--line); border-radius: 0.875rem; background: var(--raise)` like `.question-cell`.
 - Never set fixed colors without a `.dark` counterpart; prefer tokens (`--strong`, `--body-text`, `--mut`, `--mut2`, `--line`, `--line-strong`, `--raise`, `--you-bg`, `--hover-fill`, `--selected`). Fonts: `var(--font-mono)` for code/inputs.

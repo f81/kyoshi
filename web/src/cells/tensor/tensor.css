@@ -1,0 +1,203 @@
+/* Tensor (tube) diagram cell. Tube palette has light/dark variants; bands are
+ * opaque pastels (tube colour mixed into the card) drawn outer → inner. */
+.tensor-cell {
+	margin: 0;
+	padding: 1rem 1.125rem;
+	border: 1px solid var(--line);
+	border-radius: 0.875rem;
+	background: var(--raise);
+	--tube-mix: 20%;
+	--tensor-box-fill: #fbf3c4;
+	--tensor-box-stroke: #8a7a3a;
+	--tensor-tag-fill: #fff;
+	--tensor-perm: #2563eb;
+}
+.dark .tensor-cell {
+	--tube-mix: 26%;
+	--tensor-box-fill: #39331a;
+	--tensor-box-stroke: #b8a35a;
+	--tensor-tag-fill: #17171c;
+	--tensor-perm: #60a5fa;
+}
+
+.tube-orange { --tube: #ea7a12; }
+.tube-blue { --tube: #2b4fd8; }
+.tube-pink { --tube: #e0457b; }
+.tube-green { --tube: #3c9a3c; }
+.tube-purple { --tube: #8b46d6; }
+.tube-teal { --tube: #0f9b9b; }
+.tube-yellow { --tube: #d4a800; }
+.tube-red { --tube: #d93025; }
+.tube-gray { --tube: #7a7a85; }
+.dark .tube-orange { --tube: #fb9a3c; }
+.dark .tube-blue { --tube: #6b8cff; }
+.dark .tube-pink { --tube: #f472a6; }
+.dark .tube-green { --tube: #5fc35f; }
+.dark .tube-purple { --tube: #b380f5; }
+.dark .tube-teal { --tube: #2cc7c7; }
+.dark .tube-yellow { --tube: #f0c419; }
+.dark .tube-red { --tube: #f2685e; }
+.dark .tube-gray { --tube: #9c9ca6; }
+
+/* The SVG fills the column, never above 100% scale and never below the
+ * min scale set inline (TENSOR_DIAGRAM_MIN_SCALE); past that it scrolls, and
+ * the hidden side fades out so the cut-off is visible. */
+.tensor-scroll {
+	overflow-x: auto;
+	overscroll-behavior-x: contain;
+	margin: 0.5rem 0 0;
+	padding-bottom: 0.25rem;
+}
+.tensor-scroll[data-more-right] {
+	mask-image: linear-gradient(to right, #000 calc(100% - 48px), transparent);
+}
+.tensor-scroll[data-more-left] {
+	mask-image: linear-gradient(to left, #000 calc(100% - 48px), transparent);
+}
+.tensor-scroll[data-more-left][data-more-right] {
+	mask-image: linear-gradient(to right, transparent, #000 48px, #000 calc(100% - 48px), transparent);
+}
+.tensor-svg {
+	display: block;
+	width: 100%;
+	height: auto;
+	font-family: "KaTeX_Main", "Times New Roman", serif;
+	font-size: 13.5px;
+	fill: var(--strong);
+}
+.tensor-band {
+	fill: color-mix(in srgb, var(--tube) var(--tube-mix), var(--raise));
+	stroke: none;
+}
+.tensor-rim {
+	fill: none;
+	stroke: var(--tube);
+	stroke-width: 1.5;
+}
+.tensor-wire {
+	fill: none;
+	stroke: var(--strong);
+	stroke-width: 1.1;
+	opacity: 0.75;
+}
+.tensor-box {
+	fill: var(--tensor-box-fill);
+	stroke: var(--tensor-box-stroke);
+	stroke-width: 1;
+}
+.tensor-tag {
+	fill: var(--tensor-tag-fill);
+	stroke: var(--strong);
+	stroke-width: 1.1;
+}
+.tensor-op {
+	fill: var(--tensor-box-fill);
+	stroke: var(--tensor-box-stroke);
+	stroke-width: 1;
+}
+.tensor-glyph text {
+	fill: var(--strong);
+}
+.tensor-glyph:hover .tensor-box,
+.tensor-glyph:hover .tensor-op,
+.tensor-glyph:hover .tensor-tag {
+	stroke-width: 1.8;
+}
+.tensor-sym {
+	font-size: 14px;
+}
+.tensor-math {
+	font-family: "KaTeX_Math", "Times New Roman", serif;
+	font-style: italic;
+}
+.tensor-word {
+	font-family: "KaTeX_Main", "Times New Roman", serif;
+}
+.tensor-sub {
+	font-size: 0.72em;
+}
+.tensor-dot-wire {
+	fill: var(--strong);
+}
+.tensor-dot-perm {
+	fill: var(--tensor-perm);
+}
+.tensor-dash {
+	stroke: var(--tensor-perm);
+	stroke-width: 1.2;
+	stroke-dasharray: 2 2.5;
+}
+.tensor-text-name {
+	font-size: 15px;
+}
+.tensor-text-note {
+	font-size: 11.5px;
+	fill: var(--mut);
+}
+.tensor-text-perm {
+	fill: var(--tensor-perm);
+}
+.tensor-axes {
+	font-size: 12px;
+}
+.tensor-axes > tspan {
+	fill: var(--tube);
+}
+
+.tensor-legend {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.25rem 1.125rem;
+	margin: 0.5rem 0 0;
+	padding: 0;
+	list-style: none;
+	font-size: 13px;
+	color: var(--body-text);
+}
+.tensor-legend li {
+	display: inline-flex;
+	align-items: baseline;
+	gap: 0.3rem;
+}
+.tensor-legend .tensor-math,
+.tensor-legend .tensor-word {
+	font-size: 14px;
+	color: var(--strong);
+}
+.tensor-swatch {
+	align-self: center;
+	width: 18px;
+	height: 9px;
+	border-radius: 2px;
+	border-top: 1.5px solid var(--tube);
+	background: color-mix(in srgb, var(--tube) 22%, transparent);
+}
+.tensor-legend-desc {
+	color: var(--mut);
+	margin-left: 0.125rem;
+}
+
+.tensor-caption {
+	margin-top: 0.5rem;
+	font-size: 13.5px;
+	color: var(--mut);
+}
+.tensor-error {
+	margin-top: 0.5rem;
+	font-size: 13px;
+	color: var(--body-text);
+}
+.tensor-error ul {
+	margin: 0.25rem 0 0.5rem 1rem;
+	list-style: disc;
+	font-family: var(--font-mono);
+	font-size: 12px;
+}
+.tensor-error pre {
+	font-family: var(--font-mono);
+	font-size: 12px;
+	background: var(--you-bg);
+	padding: 0.5rem 0.75rem;
+	border-radius: 0.5rem;
+	overflow-x: auto;
+}

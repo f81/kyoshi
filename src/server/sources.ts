@@ -5,6 +5,8 @@ import path from "node:path";
 export interface SourceFile {
 	path: string;
 	size: number;
+	/** Last modification, ms since epoch. */
+	modified: number;
 }
 
 export interface SourceList {
@@ -34,7 +36,7 @@ export async function listSources(root: string): Promise<SourceList> {
 					truncated = true;
 					return;
 				}
-				files.push({ path: relPath, size: info.size });
+				files.push({ path: relPath, size: info.size, modified: Math.round(info.mtimeMs) });
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 /** Typed fetch helpers for the plan step 9 routes. All same-origin under
  * /api; non-2xx responses throw { status, error } parsed from { error }. */
 import type { AgentModel, AgentModelRef, AgentStatus, Cell, Notebook, NotebookMeta } from "@shared/types";
+import type { RegistryAgent, WorkspaceSettings } from "@shared/workspace-agent";
 
 export interface WorkspaceInfo {
 	root: string;
@@ -11,6 +12,13 @@ export interface WorkspaceInfo {
 export interface SourceFile {
 	path: string;
 	size: number;
+	/** Last modification, ms since epoch. */
+	modified: number;
+}
+
+export interface SourceList {
+	files: SourceFile[];
+	truncated: boolean;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -34,6 +42,24 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function listWorkspace(): Promise<WorkspaceInfo> {
 	return request<WorkspaceInfo>("/api/workspace");
+}
+
+export function getWorkspaceSettings(): Promise<WorkspaceSettings> {
+	return request<WorkspaceSettings>("/api/workspace/settings");
+}
+
+/** Sets the ACP agent every notebook in this workspace runs: a command, or a listed
+ * agent whose command the server looks up (it must already be installed). */
+export function patchWorkspaceSettings(choice: { agentCommand: string } | { agentId: string }): Promise<WorkspaceSettings> {
+	return request<WorkspaceSettings>("/api/workspace/settings", {
+		method: "PATCH",
+		body: JSON.stringify(choice),
+	});
+}
+
+/** Agents in Kyoshi's agent list (`agents.json`), with how each would run on this machine. */
+export function listRegistryAgents(): Promise<{ agents: RegistryAgent[] }> {
+	return request("/api/agents");
 }
 
 export function createNotebook(): Promise<Notebook> {
@@ -100,7 +126,7 @@ export function saveAgentDefault(id: string): Promise<AgentStatus> {
 	return request<AgentStatus>(`/api/notebooks/${id}/agent/default`, { method: "POST" });
 }
 
-export function listSources(): Promise<{ files: SourceFile[]; truncated: boolean }> {
+export function listSources(): Promise<SourceList> {
 	return request("/api/sources");
 }
 

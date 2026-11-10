@@ -1,0 +1,76 @@
+.source-mention-link,
+.prose-k .source-mention-link {
+	color: inherit;
+	font-weight: 500;
+	text-decoration: underline;
+	text-decoration-color: var(--mut);
+	text-underline-offset: 3px;
+	text-decoration-thickness: 1px;
+	border-radius: 3px;
+	cursor: pointer;
+	overflow-wrap: anywhere;
+}
+.source-mention-link:hover {
+	background: var(--selected);
+	text-decoration-color: currentColor;
+}
+.source-mention-link:focus-visible {
+	outline: 2px solid var(--focus);
+	outline-offset: 2px;
+}
+
+/* Filename chip: rendered references and the composer's atomic mentions.
+ * Inline (not inline-flex) so it sits on the text baseline and wraps. */
+.mention-chip,
+.prose-k .mention-chip {
+	padding: 0.0625em 0.4em 0.0625em 0.3em;
+	margin: 0 0.0625em;
+	border: 1px solid var(--line-strong);
+	border-radius: 0.375em;
+	background: var(--surface);
+	color: var(--strong);
+	font-family: var(--font-sans);
+	font-size: 0.9em;
+	font-weight: 500;
+	text-decoration: none;
+	cursor: pointer;
+	overflow-wrap: anywhere;
+	-webkit-box-decoration-break: clone;
+	box-decoration-break: clone;
+}
+.mention-chip::before {
+	content: "";
+	display: inline-block;
+	width: 1em;
+	height: 1em;
+	margin-right: 0.25em;
+	vertical-align: -0.15em;
+	background-color: currentColor;
+	opacity: 0.6;
+	-webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z'/%3E%3Cpath d='M14 2v4a2 2 0 0 0 2 2h4'/%3E%3Cpath d='M16 13H8'/%3E%3Cpath d='M16 17H8'/%3E%3Cpath d='M10 9H8'/%3E%3C/svg%3E") center / contain no-repeat;
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z'/%3E%3Cpath d='M14 2v4a2 2 0 0 0 2 2h4'/%3E%3Cpath d='M16 13H8'/%3E%3Cpath d='M16 17H8'/%3E%3Cpath d='M10 9H8'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.mention-chip:hover {
+	border-color: var(--mut);
+	background: var(--selected);
+}
+.mention-chip-inert,
+.mention-chip-inert:hover {
+	border-color: var(--line-strong);
+	background: var(--surface);
+	cursor: inherit;
+}
+@media (forced-colors: active) {
+	.mention-chip::before {
+		background-color: CanvasText;
+	}
+}
+
+.source-mention-previews {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.375rem;
+	margin: 0.5rem 0;
+	font-size: 13px;
+	line-height: 1.6;
+}

@@ -7,8 +7,10 @@ import katex from "katex";
 import type { Question, QuestionCell, QuestionResponse } from "@shared/cells/question";
 import MQ from "@shared/grading/mq.js";
 import { Markdown } from "../../md/Markdown";
+import { MentionPreviews, MentionText } from "../../components/SourceMentions";
 import { useNotebookActions } from "../../actions";
 import type { CellViewProps } from "../registry";
+import { CellNumber } from "../CellNumber";
 import "./question.css";
 
 function VerdictBadge({ correct }: { correct: boolean }) {
@@ -120,11 +122,16 @@ function ShortBody({ cellId, q, response }: { cellId: string; q: Extract<Questio
 				/>
 				{preview && <span className="short-preview" dangerouslySetInnerHTML={{ __html: preview }} />}
 			</div>
+			<MentionPreviews text={input} />
 			{answered ? (
 				<>
 					<VerdictBadge correct={correct} />
 					<div className="accepted-keys">
-						Accepted: {q.answers.map((a) => <code key={a}>{a}</code>)}
+						Accepted: {q.answers.map((a) => (
+							<code key={a}>
+								<MentionText>{a}</MentionText>
+							</code>
+						))}
 					</div>
 					<Explanation text={q.explanation} />
 				</>
@@ -227,10 +234,11 @@ function FreeBody({ cellId, q, response }: { cellId: string; q: Extract<Question
 	);
 }
 
-export function QuestionView({ cell }: CellViewProps<QuestionCell>) {
+export function QuestionView({ cell, number }: CellViewProps<QuestionCell>) {
 	return (
 		<div className="question-cell">
 			<div className="section-label">
+				<CellNumber number={number} />
 				Practice · {cell.question.type === "mcq" ? "Multiple choice" : cell.question.type === "short" ? "Short answer" : "Written answer"}
 				{cell.response ? " · answered" : ""}
 			</div>

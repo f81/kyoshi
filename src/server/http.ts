@@ -4,7 +4,8 @@ import type { AgentDefaults, Notebook, ServerEvent, TeachingMode } from "../shar
 import { NotebookStore, normalizeNotebook, removeSessionDir } from "./store.ts";
 import { listSources, openSource } from "./sources.ts";
 import { TurnError, TurnRunner, type AgentPatch } from "./turns.ts";
-import { writeAgentDefaults } from "./workspace.ts";
+import { normalizeAgentCommand, writeAgentCommand, writeAgentDefaults } from "./workspace.ts";
+import { AgentRegistry } from "./agent-registry.ts";
 
 const WEB_ROOT = new URL("../../dist/web", import.meta.url).pathname;
 
@@ -41,6 +42,13 @@ function sourceResponse(file: Blob, sourcePath: string, asset = false): Response
 	if ([".html", ".htm", ".xhtml"].includes(extension)) {
 		headers["content-type"] = "text/plain; charset=utf-8";
 		headers["content-disposition"] = "attachment";
+	}
+	// WebKit disables its PDF plugin in sandboxed documents, leaving a blank
+	// frame. PDFs render in the browser's own viewer, never as app-origin
+	// script, so they only need to stay unframeable by other sites.
+	if (extension === ".pdf") {
+		headers["content-type"] = "application/pdf";
+		headers["content-security-policy"] = "default-src 'none'; frame-ancestors 'self'";
 	}
 	// The sandbox deliberately has an opaque origin. Fonts require CORS,
 	// unlike ordinary stylesheet/image subresources; no API receives it.
@@ -86,9 +94,10 @@ async function readJson(req: Request): Promise<unknown> {
 export interface StartServerOptions {
 	root: string;
 	kyoshiDir: string;
-	config: { model: string | null; thinking: string; port: number };
+	config: { agentCommand: string | null; model: string | null; thinking: string; port: number };
+	/** Agent list client; tests inject one with a local list and PATH lookup. */
+	registry?: AgentRegistry;
 	port?: number;
-	ompBin: string;
 }
 
 export interface KyoshiServer {
@@ -103,6 +112,9 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 	const runners = new Map<string, TurnRunner>();
 	// Shared by reference with every runner, so a saved default applies to the next spawn.
 	const defaults: AgentDefaults = { model: opts.config.model, thinking: opts.config.thinking };
+	const config = { agentCommand: opts.config.agentCommand === null ? null : normalizeAgentCommand(opts.config.agentCommand) };
+	const registry = opts.registry ?? new AgentRegistry();
+	let settingsChanging = false;
 
 	const runner = (id: string): TurnRunner => {
 		let r = runners.get(id);
@@ -127,7 +139,7 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 			r = new TurnRunner({
 				root: opts.root,
 				kyoshiDir: opts.kyoshiDir,
-				ompBin: opts.ompBin,
+				config,
 				defaults,
 				store,
 				notebook,
@@ -142,6 +154,57 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 
 		if (segs[0] !== "api") return staticResponse(url.pathname);
 
+		if (segs.length === 2 && segs[1] === "agents" && req.method === "GET") {
+			try {
+				return json({ agents: await registry.list() });
+			} catch (error) {
+				return errorResponse(error instanceof Error ? error.message : String(error), 502);
+			}
+		}
+
+		if (segs.length === 3 && segs[1] === "workspace" && segs[2] === "settings") {
+			if (req.method === "GET") return json({ agentCommand: config.agentCommand });
+			if (req.method === "PATCH") {
+				const body = await readJson(req);
+				const fields = body && typeof body === "object" && !Array.isArray(body) ? body : null;
+				const busy = () => settingsChanging || [...runners.values()].some((r) => r.busy);
+				let command: string;
+				if (fields && "agentId" in fields) {
+					// A listed agent: save the command that runs it here. Kyoshi never installs agents.
+					if (typeof fields.agentId !== "string") return errorResponse("agentId must be a string", 400);
+					let agents;
+					try {
+						agents = await registry.list();
+					} catch (error) {
+						return errorResponse(error instanceof Error ? error.message : String(error), 502);
+					}
+					const agent = agents.find((candidate) => candidate.id === fields.agentId);
+					if (!agent) return errorResponse(`Unknown agent "${fields.agentId}".`, 400);
+					if (!agent.command) return errorResponse(`${agent.name} can't run here: ${agent.unavailable}.`, 400);
+					command = agent.command;
+				} else if (fields && "agentCommand" in fields) {
+					try {
+						command = normalizeAgentCommand(fields.agentCommand);
+					} catch (error) {
+						return errorResponse(error instanceof Error ? error.message : String(error), 400);
+					}
+				} else {
+					return errorResponse("agentCommand or agentId is required", 400);
+				}
+				if (busy()) return errorResponse("workspace_busy", 409);
+				if (command === config.agentCommand) return json({ agentCommand: command });
+				settingsChanging = true;
+				try {
+					await Promise.all([...runners.values()].map((r) => r.closeAgent()));
+					await writeAgentCommand(opts.kyoshiDir, command);
+					config.agentCommand = command;
+					return json({ agentCommand: command });
+				} finally {
+					settingsChanging = false;
+				}
+			}
+		}
+
 		if (segs.length === 2 && segs[1] === "workspace" && req.method === "GET") {
 			return json({
 				root: opts.root,
@@ -151,6 +214,7 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 		}
 
 		if (segs[1] === "notebooks") {
+			if (settingsChanging) return errorResponse("workspace_busy", 409);
 			if (segs.length === 2 && req.method === "POST") {
 				return json(await store.createNotebook(), 201);
 			}
@@ -175,7 +239,7 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 					if (r.busy) {
 						return errorResponse("turn_running", 409);
 					}
-					r.killOmp();
+					r.killAgent();
 					runners.delete(id);
 					await store.deleteNotebook(id);
 					await removeSessionDir(opts.kyoshiDir, id);
@@ -373,7 +437,7 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 	});
 
 	const shutdown = (): void => {
-		for (const r of runners.values()) r.killOmp();
+		for (const r of runners.values()) r.killAgent();
 		runners.clear();
 		server.stop(true);
 	};

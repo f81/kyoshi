@@ -1,0 +1,127 @@
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { FileText } from "lucide-react";
+import { listSources, type SourceList } from "../api";
+import { fileMentionAt, insertFileMention, matchingFiles } from "../file-mentions";
+import type { MentionInputHandle } from "./MentionInput";
+import "./FileMentions.css";
+
+export function useFileMentions(text: string, inputRef: RefObject<MentionInputHandle | null>) {
+	const id = useId();
+	const listRef = useRef<HTMLDivElement>(null);
+	const [selection, setSelection] = useState({ start: 0, end: 0 });
+	const [focused, setFocused] = useState(false);
+	const [dismissed, setDismissed] = useState<string | null>(null);
+	const [sources, setSources] = useState<SourceList | null>(null);
+	const [loading, setLoading] = useState(false);
+	const [error, setError] = useState(false);
+	const [attempt, setAttempt] = useState(0);
+	const [active, setActive] = useState(0);
+	const mention = fileMentionAt(text, selection.start, selection.end);
+	const context = JSON.stringify([text, selection.start, selection.end]);
+	const open = focused && mention !== null && dismissed !== context;
+	const query = mention?.query ?? "";
+	const matches = useMemo(() => matchingFiles(sources?.files ?? [], query), [sources, query]);
+	const visible = matches.slice(0, 50);
+	const selected = Math.min(active, Math.max(0, visible.length - 1));
+	const canChoose = !loading && !error && visible.length > 0;
+
+	useEffect(() => { setDismissed(null); }, [text, selection.start, selection.end]);
+
+	useEffect(() => {
+		if (!open) return;
+		let alive = true;
+		setLoading(true);
+		setError(false);
+		listSources().then((result) => {
+			if (alive) setSources(result);
+		}).catch(() => {
+			if (alive) setError(true);
+		}).finally(() => {
+			if (alive) setLoading(false);
+		});
+		return () => { alive = false; };
+	}, [open, attempt]);
+
+	useLayoutEffect(() => { setActive(0); }, [query, open]);
+	useLayoutEffect(() => {
+		const list = listRef.current;
+		const option = list?.children[selected] as HTMLElement | undefined;
+		if (!list || !option) return;
+		// Scroll only the results, never the surrounding notebook.
+		if (option.offsetTop < list.scrollTop) list.scrollTop = option.offsetTop;
+		else if (option.offsetTop + option.offsetHeight > list.scrollTop + list.clientHeight) {
+			list.scrollTop = option.offsetTop + option.offsetHeight - list.clientHeight;
+		}
+	}, [selected, open, sources, loading, query]);
+
+	const syncSelection = (start: number, end: number) => {
+		setSelection((old) => old.start === start && old.end === end ? old : { start, end });
+	};
+	const choose = (path: string) => {
+		const input = inputRef.current;
+		if (!mention || !input) return;
+		const next = insertFileMention(text, mention, path);
+		setDismissed(context);
+		input.focus({ preventScroll: true });
+		input.edit(next.text, next.caret);
+	};
+	const onKeyDown = (event: KeyboardEvent<HTMLElement>): boolean => {
+		if (!open || event.nativeEvent.isComposing || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false;
+		if (event.key === "Escape") {
+			event.preventDefault();
+			event.stopPropagation();
+			setDismissed(context);
+			return true;
+		}
+		if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+			event.preventDefault();
+			if (canChoose) setActive((selected + (event.key === "ArrowDown" ? 1 : -1) + visible.length) % visible.length);
+			return true;
+		}
+		if (event.key === "Enter" || (event.key === "Tab" && canChoose)) {
+			event.preventDefault();
+			if (canChoose) choose(visible[selected]!.path);
+			return true;
+		}
+		return false;
+	};
+
+	return {
+		onKeyDown,
+		inputProps: {
+			role: "combobox",
+			"aria-haspopup": "listbox" as const,
+			"aria-label": "Message",
+			"aria-autocomplete": "list" as const,
+			"aria-controls": open ? id : undefined,
+			"aria-expanded": open,
+			"aria-activedescendant": open && canChoose ? `${id}-${selected}` : undefined,
+			onSelectionChange: syncSelection,
+			onFocus: () => setFocused(true),
+			onBlur: () => setFocused(false),
+		},
+		menu: open && (
+			<div className="file-mentions" onMouseDown={(event) => event.preventDefault()}>
+				<div className="file-mentions-heading"><span>Workspace files</span><span>↑↓ choose · Enter / Tab insert · Esc close</span></div>
+				<div id={id} role="listbox" aria-label="Workspace files" aria-busy={loading} className="file-mentions-list" ref={listRef}>
+					{canChoose && visible.map((file, index) => {
+						const slash = file.path.lastIndexOf("/");
+						return (
+							<div key={file.path} id={`${id}-${index}`} role="option" aria-selected={index === selected}
+								className="file-mention-option" title={file.path} onMouseEnter={() => setActive(index)} onClick={() => choose(file.path)}>
+								<FileText size={16} aria-hidden="true" />
+								<span className="file-mention-label"><span className="file-mention-name">{file.path.slice(slash + 1)}</span>
+									{slash !== -1 && <span className="file-mention-directory">{file.path.slice(0, slash + 1)}</span>}
+								</span>
+							</div>
+						);
+					})}
+				</div>
+				{loading ? <div className="file-mentions-status" role="status">Loading workspace files…</div>
+					: error ? <div className="file-mentions-status" role="alert">Couldn’t load workspace files. <button type="button" onClick={() => setAttempt((n) => n + 1)}>Retry</button></div>
+					: !matches.length ? <div className="file-mentions-status" role="status">{sources?.files.length ? "No matching files." : "No workspace files found."}</div>
+					: <div className="file-mentions-status" role="status">{matches.length > visible.length ? `Showing ${visible.length} of ${matches.length} matches. Keep typing to narrow the list.` : `${matches.length} ${matches.length === 1 ? "file" : "files"}`} · References files in this workspace{sources?.truncated ? " · File list limited to the first 5,000 files" : ""}</div>}
+			</div>
+		),
+	};
+}

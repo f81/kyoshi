@@ -1,7 +1,9 @@
-/** Turn runner: drives omp turns, folds RPC frames into notebook cells (step 5 of KYOSHI_PLAN.md). */
+/** Turn runner: folds agent events into notebook cells and coordinates learner turns. */
 import path from "node:path";
 import { gradeMcq, gradeShort } from "../shared/grading/index.ts";
-import type { Question, QuestionResponse } from "../shared/cells/question.ts";
+import type { Question, QuestionCell, QuestionResponse } from "../shared/cells/question.ts";
+import { repairEscapedNewlines } from "../shared/cells/markdown.ts";
+import type { TensorCell } from "../shared/cells/tensor.ts";
 import {
 	newId,
 	type AgentDefaults,
@@ -10,6 +12,7 @@ import {
 	type AgentPrefs,
 	type AgentStatus,
 	type Cell,
+	type CellBase,
 	type CellId,
 	type Notebook,
 	type NotebookMeta,
@@ -17,17 +20,12 @@ import {
 	type TeachingMode,
 	type Turn,
 } from "../shared/types.ts";
-import {
-	OmpProcess,
-	type HostToolCall,
-	type HostToolResult,
-	type PromptOutcome,
-	type RpcAgentState,
-	type RpcFrame,
-	type RpcModel,
-} from "./omp.ts";
+import { AcpProcess } from "./acp.ts";
+import { AGENT_NOT_CONFIGURED } from "../shared/workspace-agent.ts";
+import type { HostToolCall, HostToolResult, PromptOutcome, RpcAgentState, RpcFrame, RpcModel } from "./agent.ts";
 import { TOOL_DEFS, runHostTool } from "./tools.ts";
 import { normalizeNotebook, type NotebookStore } from "./store.ts";
+import { verifyMcq, type McqVerification } from "./mcq-verifier.ts";
 
 export class TurnError extends Error {
 	constructor(
@@ -38,7 +36,7 @@ export class TurnError extends Error {
 	}
 }
 
-type OmpLike = {
+type AgentConnection = {
 	dead: boolean;
 	start(): Promise<void>;
 	prompt(message: string): Promise<PromptOutcome>;
@@ -62,12 +60,14 @@ const HOST_TOOL_NAMES = new Set(TOOL_DEFS.map((t) => t.name));
 export interface TurnRunnerOptions {
 	root: string;
 	kyoshiDir: string;
-	ompBin: string;
+	/** Shared workspace configuration, consulted on every agent spawn; `null` until an agent is chosen. */
+	config: { agentCommand: string | null };
 	/** Shared, mutable workspace defaults; read at every spawn. */
 	defaults: AgentDefaults;
 	store: NotebookStore;
 	notebook: Notebook;
-	ompFactory?: (sessionDir: string, teachingMode: TeachingMode) => OmpLike;
+	agentFactory?: (sessionDir: string, teachingMode: TeachingMode) => AgentConnection;
+	verifyMcq?: typeof verifyMcq;
 }
 
 function errorMessage(error: unknown): string {
@@ -100,25 +100,50 @@ function titleFromText(text: string): string {
 	return space > 0 ? cut.slice(0, space) : cut;
 }
 
+function editableSource(cell: Cell): { field: string; text: string } {
+	switch (cell.kind) {
+		case "content": return { field: "markdown", text: cell.markdown };
+		case "prompt": return { field: "text", text: cell.text };
+		case "question": return { field: "question.prompt", text: cell.question.prompt };
+		case "tensor": return { field: "caption", text: cell.caption ?? "" };
+	}
+}
+
+function withEditableSource(cell: Cell, text: string): Cell {
+	switch (cell.kind) {
+		case "content": return { ...cell, markdown: text };
+		case "prompt": return { ...cell, text };
+		case "question": return { ...cell, question: { ...cell.question, prompt: text } };
+		case "tensor": return { ...cell, caption: text };
+	}
+}
+
 export class TurnRunner {
 	private readonly opts: TurnRunnerOptions;
 	private subscribers: ((ev: ServerEvent) => void)[] = [];
-	private omp: OmpLike | null = null;
+	private connection: AgentConnection | null = null;
 	private turn: Turn | null = null;
 	private currentContentId: CellId | null = null;
-	private queuedAnswersTurnIds = new Set<string>();
+	private proseStarted = false;
+	/** Close prose at a question only if the agent has already written its reply. */
+	private proseClosed = false;
+	private revision: { original: string; source: string; aborted: boolean } | null = null;
+	/** Answered question cells waiting for their answers turn, in answer order. */
+	private queuedAnswers = new Set<CellId>();
 	private pendingAnswers = 0;
 	private modeChange: Promise<void> | null = null;
 	/** An agent model/effort change owns the idle session until it settles. */
 	private agentChange: Promise<unknown> | null = null;
-	private ompStarting: Promise<OmpLike> | null = null;
-	private modelsCache: { omp: OmpLike; models: Promise<AgentModel[]> } | null = null;
+	private connectionStarting: Promise<AgentConnection> | null = null;
+	private modelsCache: { connection: AgentConnection; models: Promise<AgentModel[]> } | null = null;
 	private dirtyCells = new Map<CellId, Cell>();
 	private cellTimer: ReturnType<typeof setTimeout> | null = null;
 	private persistTimer: ReturnType<typeof setTimeout> | null = null;
 	private saveChain: Promise<void> = Promise.resolve();
 	/** True while finishTurn is still persisting/broadcasting a settled turn. */
 	private finalizing = false;
+	private readonly verifications = new Set<AbortController>();
+	private verificationEpoch = 0;
 
 	constructor(opts: TurnRunnerOptions) {
 		this.opts = opts;
@@ -135,8 +160,12 @@ export class TurnRunner {
 	}
 
 	get busy(): boolean {
-		return this.turn?.status === "running" || this.queuedAnswersTurnIds.size > 0 ||
+		return this.turn?.status === "running" || this.queuedAnswers.size > 0 || this.verifications.size > 0 ||
 			this.pendingAnswers > 0 || this.finalizing || this.modeChange !== null || this.agentChange !== null;
+	}
+
+	get editing(): boolean {
+		return this.turn?.edit !== undefined;
 	}
 
 	/** Serialize persistence and metadata commits so later saves cannot restore stale metadata. */
@@ -154,18 +183,50 @@ export class TurnRunner {
 	}
 
 	private broadcast(ev: ServerEvent): void {
+		if (ev.type === "cell") {
+			const { cell } = ev;
+			const i = this.notebook.cells.findIndex((c) => c.id === cell.id);
+			if (i >= 0) ev = { ...ev, after: i === 0 ? null : this.notebook.cells[i - 1].id };
+		}
 		for (const fn of this.subscribers) fn(ev);
 	}
 
 	private dirty(cell: Cell): void {
 		this.dirtyCells.set(cell.id, cell);
-		if (!this.cellTimer) {
-			this.cellTimer = setTimeout(() => {
-				this.cellTimer = null;
-				for (const c of this.dirtyCells.values()) this.broadcast({ type: "cell", cell: c });
-				this.dirtyCells.clear();
-			}, 50);
+		this.cellTimer ??= setTimeout(() => this.flushDirty(), 50);
+	}
+
+	/** Broadcasts batched cell updates now, so a cell placed next is never announced before its predecessor. */
+	private flushDirty(): void {
+		if (this.cellTimer) clearTimeout(this.cellTimer);
+		this.cellTimer = null;
+		for (const c of this.dirtyCells.values()) {
+			if (this.notebook.cells.includes(c)) this.broadcast({ type: "cell", cell: c });
 		}
+		this.dirtyCells.clear();
+	}
+
+	/** Answers turns write in place, right after the questions they answer;
+	 * other turns append to the notebook. Prose that arrives after a question
+	 * (allowed only when none preceded it) is the step's teaching or feedback,
+	 * so it goes above the turn's first question: the question stays last. */
+	private placeCell(cell: Cell): void {
+		const turn = this.turn;
+		const cells = this.notebook.cells;
+		if (turn && cell.kind === "content") {
+			const question = cells.findIndex((c) => c.turnId === turn.id && c.kind === "question");
+			if (question >= 0) {
+				cells.splice(question, 0, cell);
+				return;
+			}
+		}
+		let at = -1;
+		if (turn?.after) {
+			at = cells.findLastIndex((c) => c.turnId === turn.id);
+			if (at < 0) at = cells.findIndex((c) => c.id === turn.after);
+		}
+		if (at < 0) cells.push(cell);
+		else cells.splice(at + 1, 0, cell);
 	}
 
 	private schedulePersist(): void {
@@ -180,69 +241,68 @@ export class TurnRunner {
 		turnId: string;
 	}> {
 		if (this.busy) throw new TurnError(409, "turn_running");
+		this.requireAgent();
 		if (input.parentId !== undefined && !this.notebook.cells.some((c) => c.id === input.parentId)) {
 			throw new TurnError(400, `unknown parent cell ${input.parentId}`);
 		}
-		if (input.quote && !this.notebook.cells.some((c) => c.id === input.quote!.cellId)) {
-			throw new TurnError(400, `unknown parent cell ${input.quote.cellId}`);
-		}
+		const target = input.quote ? this.notebook.cells.find((c) => c.id === input.quote!.cellId) : undefined;
+		if (input.quote && !target) throw new TurnError(400, `unknown edit cell ${input.quote.cellId}`);
 
 		const now = new Date().toISOString();
 		const turn: Turn = {
 			id: newId("t_"),
 			kind: "prompt",
-			parentId: input.parentId,
+			...(input.quote
+				? { edit: { cellId: input.quote.cellId, ...(input.quote.text ? { quote: input.quote.text } : {}), request: input.text } }
+				: { parentId: input.parentId }),
 			status: "running",
 			activity: [],
 		};
 		this.turn = turn;
 		this.notebook.turns[turn.id] = turn;
 
-		const cell: Cell = {
-			id: newId("c_"),
-			createdAt: now,
-			turnId: turn.id,
-			parentId: input.parentId,
-			kind: "prompt",
-			text: input.text,
-			...(input.quote ? { quote: input.quote } : {}),
-		};
-		this.notebook.cells.push(cell);
-
-		if (this.notebook.title === "Untitled notebook") {
-			this.notebook.title = titleFromText(input.text);
+		let cell: Cell | undefined;
+		let message = input.text;
+		if (target && input.quote) {
+			const source = editableSource(target);
+			this.revision = { original: source.text, source: source.text, aborted: false };
+			message = "[kyoshi] Revise the existing notebook cell below in place. The learner's request and optional selection identify the passage to improve; integrate the answer into that passage rather than adding a reply. Use revise_cell with unique exact oldText and replacement newText from the full editable source. Preserve unrelated text and existing learner work. Only this field may change; never alter answers, options, grading, diagram source, or other cells. Do not call creation or feedback tools, and do not write a separate assistant reply. End your turn after staging the revision. A turn with no actual change is an error.\n\n" +
+				JSON.stringify({ cellId: target.id, field: source.field, source: source.text, selection: input.quote.text, request: input.text }, null, 2);
+		} else {
+			cell = {
+				id: newId("c_"),
+				createdAt: now,
+				turnId: turn.id,
+				parentId: input.parentId,
+				kind: "prompt",
+				text: input.text,
+			};
+			this.notebook.cells.push(cell);
+			if (this.notebook.title === "Untitled notebook") this.notebook.title = titleFromText(input.text);
 		}
 
 		await this.save();
-		this.broadcast({ type: "cell", cell });
+		if (cell) this.broadcast({ type: "cell", cell });
 		this.broadcast({ type: "turn", turn });
 		this.broadcast({ type: "meta", meta: this.meta });
 
-		let message = input.text;
-		if (input.quote) {
-			const quoted = truncate(input.quote.text, 2000)
-				.split("\n")
-				.map((line) => `> ${line}`)
-				.join("\n");
-			message = `The learner is asking about earlier notebook cell ${input.quote.cellId}. Quoted passage:\n${quoted}\n\n${input.text}`;
-		}
-
-		let omp: OmpLike;
+		let connection: AgentConnection;
 		try {
-			omp = await this.ensureOmp();
+			connection = await this.ensureConnection();
 		} catch (error) {
 			await this.finishTurn({ status: "error", error: error instanceof Error ? error.message : String(error) });
-			throw new TurnError(502, `omp_start_failed: ${error instanceof Error ? error.message : String(error)}`);
+			throw new TurnError(502, `agent_start_failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 
-		void this.runPrompt(omp, message);
+		if (this.revision?.aborted) await this.finishTurn({ status: "aborted" });
+		else void this.runPrompt(connection, message);
 		return { turnId: turn.id };
 	}
 
-	private async runPrompt(omp: OmpLike, message: string): Promise<void> {
+	private async runPrompt(connection: AgentConnection, message: string): Promise<void> {
 		let outcome: PromptOutcome;
 		try {
-			outcome = await omp.prompt(message);
+			outcome = await connection.prompt(message);
 		} catch (error) {
 			await this.finishTurn({ status: "error", error: error instanceof Error ? error.message : String(error) });
 			return;
@@ -250,62 +310,87 @@ export class TurnRunner {
 		await this.finishTurn(outcome);
 	}
 
-	/** One live omp per notebook; concurrent callers share a single startup. */
-	private ensureOmp(): Promise<OmpLike> {
-		if (this.omp && !this.omp.dead) return Promise.resolve(this.omp);
-		if (this.ompStarting) return this.ompStarting;
-		this.omp = null;
+	/** Rejects agent work before it starts while the workspace has no agent. */
+	private requireAgent(): void {
+		if (!this.opts.agentFactory && this.opts.config.agentCommand === null) throw new TurnError(409, AGENT_NOT_CONFIGURED);
+	}
+
+	/** One live agent per notebook; concurrent callers share a single startup. */
+	private ensureConnection(): Promise<AgentConnection> {
+		if (this.connection && !this.connection.dead) return Promise.resolve(this.connection);
+		if (this.connectionStarting) return this.connectionStarting;
+		this.connection = null;
 		const sessionDir = path.join(this.opts.kyoshiDir, "sessions", this.notebook.id);
-		const created: OmpLike = this.opts.ompFactory
-			? this.opts.ompFactory(sessionDir, this.notebook.teachingMode)
-			: new OmpProcess({
-					root: this.opts.root,
-					sessionDir,
-					ompBin: this.opts.ompBin,
-					model: this.opts.defaults.model,
-					thinking: this.opts.defaults.thinking,
-					teachingMode: this.notebook.teachingMode,
-					hostTools: TOOL_DEFS,
-				});
+		const command = this.opts.config.agentCommand;
+		let created: AgentConnection;
+		if (this.opts.agentFactory) created = this.opts.agentFactory(sessionDir, this.notebook.teachingMode);
+		else if (command === null) return Promise.reject(new TurnError(409, AGENT_NOT_CONFIGURED));
+		else {
+			created = new AcpProcess({
+				root: this.opts.root,
+				sessionDir,
+				command,
+				getContext: () => JSON.stringify(this.notebook),
+				teachingMode: this.notebook.teachingMode,
+				hostTools: TOOL_DEFS,
+			});
+		}
 		created.onEvent((frame) => this.onFrame(frame));
 		created.onHostToolCall((call) => runHostTool(call, this));
 		const starting = created
 			.start()
+			.then(() => this.applyDefaults(created))
 			.then(() => this.applyPrefs(created))
 			.then(() => {
-				this.omp = created;
+				this.connection = created;
 				return created;
 			})
 			.catch((error) => {
-				this.omp = null;
+				this.connection = null;
 				created.kill();
 				throw error;
 			})
 			.finally(() => {
-				if (this.ompStarting === starting) this.ompStarting = null;
+				if (this.connectionStarting === starting) this.connectionStarting = null;
 			});
-		this.ompStarting = starting;
+		this.connectionStarting = starting;
 		return starting;
 	}
 
-	/** Re-applies notebook overrides to a fresh process. A preference omp no longer accepts
+	/** Defaults belong to the agent that advertised their model, never to another provider. */
+	private async applyDefaults(agent: AgentConnection): Promise<void> {
+		const model = this.opts.defaults.model;
+		if (!model || this.notebook.agent?.model) return;
+		const split = model.indexOf("/");
+		if (split < 1) return;
+		const provider = model.slice(0, split);
+		const id = model.slice(split + 1);
+		const catalog = await agent.availableModels();
+		if (!catalog.some((m) => m.provider === provider && m.id === id)) return;
+		await agent.setModel(provider, id);
+		if (this.notebook.agent?.thinking === undefined && (await agent.thinkingLevels()).includes(this.opts.defaults.thinking)) {
+			await agent.setThinkingLevel(this.opts.defaults.thinking);
+		}
+	}
+
+	/** Re-applies notebook overrides to a fresh process. A preference the agent no longer accepts
 	 * (model removed from the catalog, effort or fast mode unsupported) is dropped and persisted,
 	 * so a stale choice can never keep the notebook from starting. */
-	private async applyPrefs(omp: OmpLike): Promise<void> {
+	private async applyPrefs(connection: AgentConnection): Promise<void> {
 		const prefs = this.notebook.agent;
 		if (!prefs) return;
 		const dropped: string[] = [];
 		if (prefs.model) {
 			try {
-				await omp.setModel(prefs.model.provider, prefs.model.id);
+				await connection.setModel(prefs.model.provider, prefs.model.id);
 			} catch (error) {
 				dropped.push(`model ${prefs.model.provider}/${prefs.model.id} (${errorMessage(error)})`);
 				delete prefs.model;
 			}
 		}
 		if (prefs.thinking !== undefined) {
-			if ((await omp.thinkingLevels()).includes(prefs.thinking)) {
-				await omp.setThinkingLevel(prefs.thinking);
+			if ((await connection.thinkingLevels()).includes(prefs.thinking)) {
+				await connection.setThinkingLevel(prefs.thinking);
 			} else {
 				dropped.push(`thinking level ${prefs.thinking}`);
 				delete prefs.thinking;
@@ -313,7 +398,7 @@ export class TurnRunner {
 		}
 		if (prefs.fast !== undefined) {
 			try {
-				await omp.setFastMode(prefs.fast);
+				await connection.setFastMode(prefs.fast);
 			} catch (error) {
 				dropped.push(`fast mode (${errorMessage(error)})`);
 				delete prefs.fast;
@@ -325,8 +410,8 @@ export class TurnRunner {
 		}
 	}
 
-	private async readStatus(omp: OmpLike): Promise<AgentStatus> {
-		const [state, thinkingLevels] = await Promise.all([omp.getState(), omp.thinkingLevels()]);
+	private async readStatus(connection: AgentConnection): Promise<AgentStatus> {
+		const [state, thinkingLevels] = await Promise.all([connection.getState(), connection.thinkingLevels()]);
 		const usage = state.contextUsage;
 		return {
 			model: state.model
@@ -336,31 +421,33 @@ export class TurnRunner {
 			thinkingLevels,
 			fast: { enabled: state.fastModeEnabled === true, active: state.fastModeActive === true },
 			context: usage ? { tokens: usage.tokens, window: usage.contextWindow, percent: usage.percent } : null,
+			...(state.capabilities ? { capabilities: state.capabilities } : {}),
 			prefs: { ...this.notebook.agent },
 			defaults: { ...this.opts.defaults },
 		};
 	}
 
-	private async liveOmp(): Promise<OmpLike> {
-		// A status read during a mode commit must not respawn omp with the outgoing prompt.
+	private async liveConnection(): Promise<AgentConnection> {
+		// A status read during a mode commit must not start an agent with outgoing instructions.
 		while (this.modeChange) await this.modeChange.catch(() => {});
+		this.requireAgent();
 		try {
-			return await this.ensureOmp();
+			return await this.ensureConnection();
 		} catch (error) {
-			throw new TurnError(502, `omp_start_failed: ${errorMessage(error)}`);
+			throw new TurnError(502, `agent_start_failed: ${errorMessage(error)}`);
 		}
 	}
 
-	/** Live model, effort and speed tier; starts omp when it is not running. */
+	/** Live model, effort and speed tier; starts the agent when it is not running. */
 	async agentStatus(): Promise<AgentStatus> {
-		return this.readStatus(await this.liveOmp());
+		return this.readStatus(await this.liveConnection());
 	}
 
-	/** omp's model catalog, cached for the life of the process. */
+	/** Agent model catalog, cached for the life of the process. */
 	async listModels(): Promise<AgentModel[]> {
-		const omp = await this.liveOmp();
-		if (this.modelsCache?.omp !== omp) {
-			const models = omp.availableModels().then((list) =>
+		const connection = await this.liveConnection();
+		if (this.modelsCache?.connection !== connection) {
+			const models = connection.availableModels().then((list) =>
 				list.map((m) => ({
 					provider: m.provider,
 					id: m.id,
@@ -371,7 +458,7 @@ export class TurnRunner {
 			models.catch(() => {
 				if (this.modelsCache?.models === models) this.modelsCache = null;
 			});
-			this.modelsCache = { omp, models };
+			this.modelsCache = { connection, models };
 		}
 		return this.modelsCache.models;
 	}
@@ -396,32 +483,32 @@ export class TurnRunner {
 		if (this.busy) throw new TurnError(409, "turn_running");
 
 		const change = (async () => {
-			const omp = await this.liveOmp();
+			const connection = await this.liveConnection();
 			const prefs: AgentPrefs = { ...this.notebook.agent };
 			if (model) {
 				try {
-					await omp.setModel(model.provider, model.id);
+					await connection.setModel(model.provider, model.id);
 				} catch (error) {
 					throw new TurnError(400, errorMessage(error));
 				}
 				prefs.model = { provider: model.provider, id: model.id };
 			}
 			if (thinking !== undefined) {
-				const levels = await omp.thinkingLevels();
+				const levels = await connection.thinkingLevels();
 				if (!levels.includes(thinking)) {
 					throw new TurnError(400, `thinking level ${thinking} is not available for this model (${levels.join(", ")})`);
 				}
-				await omp.setThinkingLevel(thinking);
+				await connection.setThinkingLevel(thinking);
 			}
 			if (fast !== undefined) {
 				try {
-					await omp.setFastMode(fast);
+					await connection.setFastMode(fast);
 				} catch (error) {
 					throw new TurnError(400, errorMessage(error));
 				}
 			}
-			const status = await this.readStatus(omp);
-			// Record what omp actually selected: a model switch may clamp effort or disable fast mode.
+			const status = await this.readStatus(connection);
+			// Record the agent's selected settings after a model switch.
 			if (thinking !== undefined || (model && prefs.thinking !== undefined)) {
 				if (status.thinking === null) delete prefs.thinking;
 				else prefs.thinking = status.thinking;
@@ -448,25 +535,27 @@ export class TurnRunner {
 		}
 	}
 
-	/** Pushes fresh status (context usage, clamped effort, changed defaults) to subscribers without starting omp. */
+	/** Pushes fresh status (context usage, clamped effort, changed defaults) to subscribers without starting connection. */
 	publishAgent(): void {
-		const omp = this.omp;
-		if (!omp || omp.dead) return;
-		void this.readStatus(omp).then(
+		const connection = this.connection;
+		if (!connection || connection.dead) return;
+		void this.readStatus(connection).then(
 			(agent) => this.broadcast({ type: "agent", agent }),
 			() => {},
 		);
 	}
 
-	/** Folds an omp event frame into the running turn. */
+	/** Folds an connection event frame into the running turn. */
 	private onFrame(frame: RpcFrame): void {
 		const turn = this.turn;
 		if (!turn || turn.status !== "running") return;
 
 		if (frame.type === "message_update") {
+			if (turn.edit || this.proseClosed) return;
 			const ev = frame.assistantMessageEvent;
 			if (typeof ev !== "object" || ev === null || !("type" in ev) || ev.type !== "text_delta") return;
 			if (!("delta" in ev) || typeof ev.delta !== "string") return;
+			this.proseStarted ||= /\S/.test(ev.delta);
 			const cell = this.currentContentCell();
 			cell.markdown += ev.delta;
 			this.dirty(cell);
@@ -475,6 +564,7 @@ export class TurnRunner {
 		}
 
 		if (frame.type === "message_end") {
+			if (turn.edit || this.proseClosed) return;
 			const message = frame.message;
 			if (typeof message !== "object" || message === null || !("role" in message) || message.role !== "assistant") {
 				return;
@@ -531,7 +621,7 @@ export class TurnRunner {
 			markdown: "",
 			status: "streaming",
 		};
-		this.notebook.cells.push(cell);
+		this.placeCell(cell);
 		this.currentContentId = cell.id;
 		return cell;
 	}
@@ -540,42 +630,121 @@ export class TurnRunner {
 		const turn = this.turn;
 		if (!turn || turn.status !== "running") return;
 		this.finalizing = true;
-		turn.status = outcome.status;
-		if (outcome.error) turn.error = outcome.error;
+		if (turn.edit) {
+			await this.finishRevision(turn, outcome);
+		} else {
+			turn.status = outcome.status;
+			if (outcome.error) turn.error = outcome.error;
 
-		const touched: Cell[] = [];
-		if (this.currentContentId) {
-			const cell = this.notebook.cells.find((c) => c.id === this.currentContentId);
-			if (cell && cell.kind === "content" && cell.status === "streaming") {
-				cell.status = outcome.status === "completed" ? "done" : outcome.status;
-				touched.push(cell);
+			const touched: Cell[] = [];
+			if (this.currentContentId) {
+				const cell = this.notebook.cells.find((c) => c.id === this.currentContentId);
+				if (cell && cell.kind === "content" && cell.status === "streaming") {
+					cell.status = outcome.status === "completed" ? "done" : outcome.status;
+					touched.push(cell);
+				}
+				this.currentContentId = null;
 			}
-			this.currentContentId = null;
-		}
-		// Drop content cells that ended up empty.
-		for (let i = this.notebook.cells.length - 1; i >= 0; i--) {
-			const c = this.notebook.cells[i];
-			if (c.kind === "content" && c.turnId === turn.id && c.markdown.trim() === "") {
-				this.notebook.cells.splice(i, 1);
+			// Drop content cells that ended up empty.
+			for (let i = this.notebook.cells.length - 1; i >= 0; i--) {
+				const c = this.notebook.cells[i];
+				if (c.kind === "content" && c.turnId === turn.id && c.markdown.trim() === "") {
+					this.notebook.cells.splice(i, 1);
+				}
 			}
-		}
 
-		if (this.persistTimer) {
-			clearTimeout(this.persistTimer);
-			this.persistTimer = null;
+			if (this.persistTimer) {
+				clearTimeout(this.persistTimer);
+				this.persistTimer = null;
+			}
+			await this.save();
+			this.broadcast({ type: "turn", turn: { ...turn, activity: [...turn.activity] } });
+			for (const cell of touched) this.broadcast({ type: "cell", cell });
 		}
-		await this.save();
-		this.broadcast({ type: "turn", turn: { ...turn, activity: [...turn.activity] } });
-		for (const cell of touched) this.broadcast({ type: "cell", cell });
 
 		this.turn = null;
+		this.revision = null;
+		this.proseStarted = false;
+		this.proseClosed = false;
 		this.finalizing = false;
 		this.startQueuedAnswers();
 		this.publishAgent();
 	}
 
+	private async finishRevision(turn: Turn, outcome: PromptOutcome): Promise<void> {
+		const edit = turn.edit!;
+		const revision = this.revision;
+		turn.status = revision?.aborted ? "aborted" : outcome.status;
+		if (outcome.error) turn.error = outcome.error;
+		if (turn.status === "completed" && (!revision || revision.source === revision.original)) {
+			turn.status = "error";
+			turn.error = "The revision made no changes; the original cell was kept.";
+		}
+		let touched: Cell | undefined;
+		try {
+			if (turn.status === "completed" && revision) {
+				const target = this.notebook.cells.find((cell) => cell.id === edit.cellId);
+				if (target?.kind === "question" && target.question.type === "mcq") {
+					await this.verifyQuestion({ ...target.question, prompt: revision.source });
+				}
+				if (revision.aborted) throw new Error("Revision cancelled during verification");
+				const commit = this.saveChain.then(async () => {
+					const index = this.notebook.cells.findIndex((c) => c.id === edit.cellId);
+					if (revision.aborted) throw new Error("Revision cancelled before commit");
+					if (index < 0) throw new Error(`unknown edit cell ${edit.cellId}`);
+					const updated: Notebook = {
+						...this.notebook,
+						cells: this.notebook.cells.map((cell, i) => i === index ? withEditableSource(cell, revision.source) : cell),
+						turns: { ...this.notebook.turns, [turn.id]: { ...turn, edit: { ...edit, updated: true } } },
+					};
+					await this.opts.store.saveNotebook(updated);
+					const cell = withEditableSource(this.notebook.cells[index], revision.source);
+					this.notebook.cells[index] = cell;
+					this.notebook.updatedAt = updated.updatedAt;
+					edit.updated = true;
+					this.dirtyCells.delete(cell.id);
+					touched = cell;
+				});
+				this.saveChain = commit.catch(() => {});
+				await commit;
+			} else {
+				await this.save();
+			}
+		} catch (error) {
+			turn.status = revision?.aborted ? "aborted" : "error";
+			turn.error = `Could not commit revision; the original cell was kept: ${errorMessage(error)}`;
+			await this.save().catch(() => {});
+		}
+		if (touched) this.broadcast({ type: "cell", cell: touched });
+		this.broadcast({ type: "turn", turn: { ...turn, edit: { ...edit }, activity: [...turn.activity] } });
+	}
+
+	reviseCell(oldText: string, newText: string): { ok: true } | { ok: false; error: string } {
+		const revision = this.revision;
+		if (!this.editing || this.turn?.status !== "running" || !revision || revision.aborted) {
+			return { ok: false, error: "revise_cell is only available during a running Ask revision." };
+		}
+		if (oldText === newText) return { ok: false, error: "Revision is a no-op; oldText and newText must differ." };
+		if (oldText === "") {
+			if (revision.source !== "") return { ok: false, error: "Empty oldText is only allowed for an empty editable source." };
+			revision.source = newText;
+			return { ok: true };
+		}
+		const start = revision.source.indexOf(oldText);
+		if (start < 0) return { ok: false, error: "oldText does not exactly match the current editable source." };
+		if (revision.source.indexOf(oldText, start + 1) >= 0) {
+			return { ok: false, error: "oldText is ambiguous; include enough surrounding text to match exactly once." };
+		}
+		revision.source = revision.source.slice(0, start) + newText + revision.source.slice(start + oldText.length);
+		return { ok: true };
+	}
+
 	async abort(): Promise<void> {
-		if (this.turn?.status === "running" && this.omp) this.omp.abort();
+		this.verificationEpoch++;
+		for (const controller of this.verifications) controller.abort();
+		if (this.turn?.status !== "running" && !this.finalizing) return;
+		if (this.revision) this.revision.aborted = true;
+		this.connection?.abort();
 	}
 
 	async answer(
@@ -616,73 +785,99 @@ export class TurnRunner {
 		} finally {
 			this.pendingAnswers--;
 		}
-		this.checkAnswerBatch(cell.turnId);
+		this.queueUnreportedAnswers();
 		return cell;
 	}
 
-	/** If every question of the turn is answered and not yet reported, start (or queue) the answers turn. */
-	private checkAnswerBatch(turnId: string): void {
-		const turn = this.notebook.turns[turnId];
-		if (!turn || turn.answersReported === true) return;
-		const questions = this.notebook.cells.filter((c): c is Extract<Cell, { kind: "question" }> =>
-			c.kind === "question" ? c.turnId === turnId : false,
-		);
-		if (questions.length === 0 || !questions.every((c) => c.response !== undefined)) return;
-		turn.answersReported = true;
-		this.queuedAnswersTurnIds.add(turnId);
+	/** Queues an answers turn for every answered question not yet reported, in notebook order.
+	 * Each answer gets its own reply directly below its question. Sweeping all questions (not
+	 * just the one answered) also recovers answers left waiting by the former whole-set rule. */
+	private queueUnreportedAnswers(): void {
+		const reported = new Set<CellId>(this.queuedAnswers);
+		for (const turn of Object.values(this.notebook.turns)) {
+			if (turn.kind === "answers" && turn.after) reported.add(turn.after);
+		}
+		for (const c of this.notebook.cells) {
+			if (c.kind !== "question" || !c.response || reported.has(c.id)) continue;
+			if (this.notebook.turns[c.turnId]?.answersReported) continue;
+			this.queuedAnswers.add(c.id);
+		}
 		this.startQueuedAnswers();
 	}
 
 	private startQueuedAnswers(): void {
 		if (this.turn || this.finalizing || this.pendingAnswers > 0 || this.modeChange || this.agentChange) return;
-		const queued = this.queuedAnswersTurnIds.values().next().value;
+		const queued = this.queuedAnswers.values().next().value;
 		if (queued === undefined) return;
-		this.queuedAnswersTurnIds.delete(queued);
+		this.queuedAnswers.delete(queued);
 		// Admission is synchronous, so no idle gap exists between queued turns.
 		void this.startAnswersTurn(queued);
 	}
 
-	private buildAnswersMessage(turnId: string): { message: string; parentId?: CellId } {
-		const questions = this.notebook.cells.filter(
-			(c): c is Extract<Cell, { kind: "question" }> => c.kind === "question" && c.turnId === turnId,
-		);
-		const lines: string[] = ["[kyoshi] The learner answered your question set."];
-		questions.forEach((cell, i) => {
-			const q = cell.question;
-			const r = cell.response!;
-			const n = i + 1;
-			if (q.type === "mcq" && r.type === "mcq") {
-				const chose = r.selected.map((idx) => q.options[idx]?.text ?? "").filter((t) => t !== "").join(" | ");
-				const correct = q.options.filter((o) => o.correct).map((o) => o.text).join(" | ");
-				lines.push(
-					`${n}. Cell ${cell.id} (mcq): "${truncate(q.prompt, 200)}" — chose: "${chose}" — ${
-						r.correct ? "correct" : "incorrect"
-					}; correct: "${correct}"`,
-				);
-			} else if (q.type === "short" && r.type === "short") {
-				lines.push(
-					`${n}. Cell ${cell.id} (short): "${q.prompt}" — answered: \`${r.input}\` — ${
-						r.correct ? "correct" : "incorrect"
-					}; key: ${q.answers.join(", ")}`,
-				);
-			} else if (q.type === "free" && r.type === "free") {
-				lines.push(`${n}. Cell ${cell.id} (free): "${q.prompt}" — wrote:`);
-				for (const line of r.text.split("\n")) lines.push(`   ${line}`);
-				lines.push(`   → Grade this with grade_response before writing feedback.`);
-			}
-		});
+	private buildAnswerMessage(cell: Extract<Cell, { kind: "question" }>): string {
+		const q = cell.question;
+		const r = cell.response!;
+		const lines: string[] = ["[kyoshi] The learner answered a question."];
+		if (q.type === "mcq" && r.type === "mcq") {
+			const chose = r.selected.map((idx) => q.options[idx]?.text ?? "").filter((t) => t !== "").join(" | ");
+			const correct = q.options.filter((o) => o.correct).map((o) => o.text).join(" | ");
+			lines.push(
+				`Cell ${cell.id} (mcq): "${truncate(q.prompt, 200)}" — chose: "${chose}" — ${
+					r.correct ? "correct" : "incorrect"
+				}; correct: "${correct}"`,
+			);
+		} else if (q.type === "short" && r.type === "short") {
+			lines.push(
+				`Cell ${cell.id} (short): "${q.prompt}" — answered: \`${r.input}\` — ${
+					r.correct ? "correct" : "incorrect"
+				}; key: ${q.answers.join(", ")}`,
+			);
+		} else if (q.type === "free" && r.type === "free") {
+			lines.push(`Cell ${cell.id} (free): "${q.prompt}" — wrote:`);
+			for (const line of r.text.split("\n")) lines.push(`   ${line}`);
+			lines.push(`   → Grade this with grade_response before writing feedback.`);
+		}
+
+		// Where the reply lands decides what it may do: within an open set it is feedback only;
+		// above later lesson material it must not continue the lesson.
+		const cells = this.notebook.cells;
+		const set = new Set(cells.filter((c) => c.kind === "question" && c.turnId === cell.turnId).map((c) => c.id));
+		const open = cells.filter((c) => set.has(c.id) && c.kind === "question" && !c.response).length;
+		const setTurns = new Set([cell.turnId]);
+		for (const t of Object.values(this.notebook.turns)) if (t.after && set.has(t.after)) setTurns.add(t.id);
+		const later = cells
+			.slice(cells.indexOf(cell) + 1)
+			.filter((c) => c.parentId === cell.parentId && !setTurns.has(c.turnId)).length;
 		lines.push(
-			"Give brief, targeted feedback on the mistakes (and confirm what was right in one line), then continue the lesson or offer next steps.",
+			"Your reply is inserted directly below this question. Say what was right or wrong and why. A correct mcq pick alone is weak evidence (it may be a guess); it is not proof the step landed. Do not end with a menu of options.",
 		);
-		return { message: lines.join("\n"), parentId: questions[0]?.parentId };
+		if (open > 0) {
+			lines.push(
+				`${open} other question${open === 1 ? " of this set is" : "s of this set are"} still unanswered. Give feedback on this answer only — re-explain the idea if it was missed — and do not continue the lesson or pose new questions yet.`,
+			);
+		} else if (later > 0) {
+			lines.push(
+				`This question is earlier in the notebook, above ${later} later cell${later === 1 ? "" : "s"} the learner has already seen. Keep the reply about this answer — feedback, and a re-explanation or a follow-up check on the same idea if needed. Do not continue the lesson past what follows or repeat it.`,
+			);
+		} else {
+			lines.push(
+				"Then continue per your teaching mode — next step if it landed, re-explain differently or break it into smaller steps if it did not.",
+			);
+		}
+		return lines.join("\n");
 	}
 
-	private async startAnswersTurn(turnId: string): Promise<void> {
-		const { message, parentId } = this.buildAnswersMessage(turnId);
+	private async startAnswersTurn(questionId: CellId): Promise<void> {
+		const question = this.notebook.cells.find((c) => c.id === questionId);
+		if (question?.kind !== "question" || !question.response) {
+			this.startQueuedAnswers();
+			return;
+		}
 		const turn: Turn = {
 			id: newId("t_"),
 			kind: "answers",
-			parentId,
+			parentId: question.parentId,
+			after: question.id,
 			status: "running",
 			activity: [],
 		};
@@ -690,14 +885,14 @@ export class TurnRunner {
 		this.notebook.turns[turn.id] = turn;
 		this.broadcast({ type: "turn", turn });
 
-		let omp: OmpLike;
+		let connection: AgentConnection;
 		try {
-			omp = await this.ensureOmp();
+			connection = await this.ensureConnection();
 		} catch (error) {
 			await this.finishTurn({ status: "error", error: error instanceof Error ? error.message : String(error) });
 			return;
 		}
-		await this.runPrompt(omp, message);
+		await this.runPrompt(connection, this.buildAnswerMessage(question));
 	}
 
 	async updateMetadata(patch: { title?: string; teachingMode?: TeachingMode }): Promise<NotebookMeta> {
@@ -714,11 +909,11 @@ export class TurnRunner {
 
 		const next = this.saveChain.then(async () => {
 			if (modeChanged) {
-				// EOF lets OMP flush its session before a new prompt process resumes the same directory.
-				// A status read may be mid-startup; that process carries the old prompt too.
-				const live = this.omp ?? (await this.ompStarting?.catch(() => null));
+				// Finish the old connection before starting a session with new teaching instructions.
+				// A status read may be mid-startup and carries the old instructions too.
+				const live = this.connection ?? (await this.connectionStarting?.catch(() => null));
 				await live?.close();
-				this.omp = null;
+				this.connection = null;
 			}
 			const updated: Notebook = {
 				...this.notebook,
@@ -743,26 +938,83 @@ export class TurnRunner {
 		}
 	}
 
-	addQuestion(q: Question): CellId {
+	/** Appends a cell created by a host tool to the running turn. Closes the
+	 * streaming content cell first so text after the tool call starts a new
+	 * content cell below this one (notebook order = agent order). */
+	private appendToolCell<C extends Cell>(fields: Omit<C, keyof CellBase>): C {
 		const turn = this.turn;
 		const turnId = turn?.id ?? Object.keys(this.notebook.turns).at(-1) ?? newId("t_");
 		if (this.currentContentId) {
-			const cell = this.notebook.cells.find((c) => c.id === this.currentContentId);
-			if (cell && cell.kind === "content" && cell.status === "streaming") cell.status = "done";
+			const index = this.notebook.cells.findIndex((c) => c.id === this.currentContentId);
+			const cell = this.notebook.cells[index];
+			if (cell?.kind === "content" && cell.status === "streaming") {
+				cell.status = "done";
+				// Drop whitespace-only prose now so the next cell is never placed after a cell finishTurn removes.
+				if (cell.markdown.trim() === "") this.notebook.cells.splice(index, 1);
+			}
 			this.currentContentId = null;
 		}
-		const cell: Extract<Cell, { kind: "question" }> = {
+		this.flushDirty();
+		const cell = {
 			id: newId("c_"),
 			createdAt: new Date().toISOString(),
 			turnId,
 			parentId: turn?.parentId,
-			kind: "question",
-			question: q,
-		};
-		this.notebook.cells.push(cell);
+			...fields,
+		} as C;
+		this.placeCell(cell);
 		void this.save();
 		this.broadcast({ type: "cell", cell });
-		return cell.id;
+		return cell;
+	}
+
+	async verifyQuestion(q: Extract<Question, { type: "mcq" }>): Promise<void> {
+		const controller = new AbortController();
+		const command = this.opts.config.agentCommand;
+		this.verifications.add(controller);
+		try {
+			if (command === null) throw new Error("MCQ verification failed: no agent is configured");
+			const result: McqVerification = await (this.opts.verifyMcq ?? verifyMcq)(q, {
+				root: this.opts.root,
+				command,
+				signal: controller.signal,
+			});
+			if (controller.signal.aborted) throw new Error("MCQ verification cancelled");
+			if (!result.ok) throw new Error(`MCQ verification failed: ${result.error}`);
+		} finally {
+			this.verifications.delete(controller);
+		}
+	}
+
+	/** True once the running turn's prose is closed by a question posed after it. */
+	get proseBeforeQuestion(): boolean {
+		return this.proseClosed;
+	}
+
+	async addQuestion(q: Question): Promise<CellId> {
+		const turn = this.turn;
+		// A retried call (e.g. after the agent's MCP request timed out) returns the cell already posted.
+		const posed = (): CellId | undefined => {
+			const key = JSON.stringify(q);
+			return this.notebook.cells.find((c) =>
+				c.kind === "question" && turn !== null && c.turnId === turn.id && JSON.stringify(c.question) === key
+			)?.id;
+		};
+		const existing = posed();
+		if (existing) return existing;
+		const epoch = this.verificationEpoch;
+		if (q.type === "mcq") await this.verifyQuestion(q);
+		if (this.verificationEpoch !== epoch || this.turn !== turn || (turn && turn.status !== "running")) {
+			throw new Error("The question's turn is no longer running");
+		}
+		const raced = posed();
+		if (raced) return raced;
+		this.proseClosed ||= this.proseStarted;
+		return this.appendToolCell<QuestionCell>({ kind: "question", question: q }).id;
+	}
+
+	addTensorDiagram(diagram: { title: string; source: string; caption?: string }): CellId {
+		return this.appendToolCell<TensorCell>({ kind: "tensor", ...diagram }).id;
 	}
 
 	recordFeedback(
@@ -778,14 +1030,33 @@ export class TurnRunner {
 		if (response === undefined || response.type !== "free") {
 			return { ok: false, error: `Question ${cellId} has no answer yet` };
 		}
-		response.feedback = { verdict, markdown: feedback };
+		response.feedback = { verdict, markdown: repairEscapedNewlines(feedback) };
 		void this.save();
 		this.broadcast({ type: "cell", cell });
 		return { ok: true };
 	}
 
-	killOmp(): void {
-		this.omp?.kill();
-		this.omp = null;
+	/** Stops an idle connection before changing the workspace command. */
+	async closeAgent(): Promise<void> {
+		if (this.busy) throw new TurnError(409, "turn_running");
+		const closing = (async () => {
+			const live = this.connection ?? (await this.connectionStarting?.catch(() => null));
+			await live?.close();
+			this.connection = null;
+			this.modelsCache = null;
+		})();
+		this.agentChange = closing;
+		try {
+			await closing;
+		} finally {
+			if (this.agentChange === closing) this.agentChange = null;
+		}
+	}
+
+	killAgent(): void {
+		this.verificationEpoch++;
+		for (const controller of this.verifications) controller.abort();
+		this.connection?.kill();
+		this.connection = null;
 	}
 }

@@ -57,10 +57,10 @@ export function EmptyState({
 			<button type="button" className="empty-sources" onClick={onBrowseSources}>
 				<FolderOpen size={14} />
 				{sourceCount === null
-					? "Browse course files"
+					? "Browse workspace files"
 					: sourceCount === 0
-						? "No course files found in this folder"
-						: `Reading from ${sourceCount} course file${sourceCount === 1 ? "" : "s"}`}
+						? "No files found in this workspace"
+						: `Reading from ${sourceCount} workspace file${sourceCount === 1 ? "" : "s"}`}
 			</button>
 		</div>
 	);

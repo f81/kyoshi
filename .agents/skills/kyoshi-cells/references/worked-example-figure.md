@@ -157,7 +157,7 @@ export interface HostToolTarget {
 	}
 ````
 
-`TOOL_DEFS` is registered with omp at spawn (`set_host_tools`), so no other wiring is needed. Restart `kyoshi serve` (and start a new omp process) to pick it up.
+`TOOL_DEFS` is exposed to every ACP agent through Kyoshi's MCP server when a session starts, so no other wiring is needed. Restart `kyoshi serve` (new agent sessions pick it up) to use it.
 
 ## 7. TurnRunner — `src/server/turns.ts`
 
@@ -211,7 +211,7 @@ import type { Question, QuestionCell, QuestionResponse } from "../shared/cells/q
 
 ## 8. Teach the teacher
 
-Add one bullet near the `pose_question` bullets in **both** `omp/prompts/teacher.md` and `omp/prompts/teacher-adhd.md`, e.g.:
+Add one bullet near the `pose_question` bullets in **both** `prompts/teacher.md` and `prompts/teacher-adhd.md`, e.g.:
 
 ````md
 - Use `show_figure` for a diagram the learner should study on its own (pipelines, dependency chains, state machines). Small inline sketches can stay as ```mermaid fences in your text.
@@ -238,7 +238,7 @@ test("show_figure adds a figure cell between the surrounding text cells", async 
 	];
 	const { runner } = makeRunner(notebook, kyoshiDir, frames, store);
 	await runner.startPrompt({ text: "draw it" });
-	await (runner["omp"] as FakeOmp).play();
+	await (runner["connection"] as FakeAgent).play();
 	await awaitTurnEnd(runner);
 
 	expect(notebook.cells.map((c) => c.kind)).toEqual(["prompt", "content", "figure", "content"]);

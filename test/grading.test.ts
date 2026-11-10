@@ -61,4 +61,55 @@ describe("validateQuestion", () => {
 		});
 		expect(problems).toContain("no option is marked correct");
 	});
+
+	test("mcq whose correct option is clearly the longest is rejected", () => {
+		const giveaway = validateQuestion({
+			type: "mcq",
+			prompt: "p",
+			options: [
+				{ text: "R² rises; adjusted R² can fall", correct: false },
+				{ text: "R² never falls; adjusted R² falls unless the added F statistic exceeds 1", correct: true },
+				{ text: "Both stay the same", correct: false },
+			],
+			explanation: "e",
+		});
+		expect(giveaway.question).toBeUndefined();
+		expect(giveaway.problems.some((p) => p.startsWith("the correct option is clearly the longest"))).toBe(true);
+
+		// Slightly longer correct answers and select-all sets with a long distractor stay allowed.
+		for (const options of [
+			[
+				{ text: "Omitting X2 biases b1 when X1 and X2 are correlated", correct: true },
+				{ text: "Omitting X2 biases b1 whenever beta2 is nonzero at all", correct: false },
+			],
+			[
+				{ text: "a much longer correct option than the rest of them", correct: true },
+				{ text: "short", correct: true },
+				{ text: "also short", correct: false },
+			],
+		]) {
+			expect(validateQuestion({ type: "mcq", prompt: "p", options, explanation: "e" }).problems).toEqual([]);
+		}
+	});
+
+	test("repairs doubly-escaped newlines in rendered text, keeping LaTeX and code", () => {
+		const { question } = validateQuestion({
+			type: "mcq",
+			prompt: "Line one:\\nLine two with $a\\neq b$",
+			options: [
+				{ text: "first\\nsecond", correct: true },
+				{ text: "before\n```\nkeep \\n raw\n```", correct: false },
+			],
+			explanation: "Because $\\nu$ matters.\\n\\nSecond paragraph.",
+		});
+		expect(question).toEqual({
+			type: "mcq",
+			prompt: "Line one:\nLine two with $a\\neq b$",
+			options: [
+				{ text: "first\nsecond", correct: true },
+				{ text: "before\n```\nkeep \\n raw\n```", correct: false },
+			],
+			explanation: "Because $\\nu$ matters.\n\nSecond paragraph.",
+		});
+	});
 });

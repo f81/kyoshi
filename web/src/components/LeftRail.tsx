@@ -7,6 +7,8 @@ import { useEffect, useRef, useState } from "react";
 import { FolderOpen, Moon, Plus, Sun } from "lucide-react";
 import type { NotebookMeta } from "@shared/types";
 import type { OutlineItem } from "@shared/outline";
+import { sourceMentions } from "../source-mentions";
+import { MentionText } from "./SourceMentions";
 
 function ThemeToggle() {
 	const [dark, setDark] = useState(() => document.documentElement.classList.contains("dark"));
@@ -87,40 +89,45 @@ export function LeftRail({
 				<div className="rail-section">
 					<div className="rail-label">Notebooks</div>
 					<ul className="rail-list">
-						{sorted.map((nb) => (
-							<li key={nb.id}>
-								{renaming === nb.id ? (
-									<input
-										ref={inputRef}
-										className="rail-rename"
-										value={draft}
-										maxLength={120}
-										onChange={(e) => setDraft(e.target.value)}
-										onBlur={commit}
-										onKeyDown={(e) => {
-											if (e.key === "Enter") commit();
-											if (e.key === "Escape") setRenaming(null);
-										}}
-									/>
-								) : (
-									<button
-										type="button"
-										className={`rail-item ${nb.id === activeId ? "rail-item-active" : ""}`}
-										title="Double-click to rename"
-										onClick={() => {
-											location.hash = `#/nb/${nb.id}`;
-											onClose?.();
-										}}
-										onDoubleClick={() => {
-											setRenaming(nb.id);
-											setDraft(nb.title);
-										}}
-									>
-										{nb.title}
-									</button>
-								)}
-							</li>
-						))}
+						{sorted.map((nb) => {
+							const startRename = () => {
+								setRenaming(nb.id);
+								setDraft(nb.title);
+							};
+							return (
+								<li key={nb.id}>
+									{renaming === nb.id ? (
+										<input
+											ref={inputRef}
+											className="rail-rename"
+											value={draft}
+											maxLength={120}
+											onChange={(e) => setDraft(e.target.value)}
+											onBlur={commit}
+											onKeyDown={(e) => {
+												if (e.key === "Enter") commit();
+												if (e.key === "Escape") setRenaming(null);
+											}}
+										/>
+									) : (
+										<button
+											type="button"
+											className={`rail-item ${nb.id === activeId ? "rail-item-active" : ""}`}
+											title="Double-click to rename"
+											onClick={() => {
+												location.hash = `#/nb/${nb.id}`;
+												onClose?.();
+											}}
+											onDoubleClick={startRename}
+										>
+											{/* A title can quote the first prompt; references show as inert chips
+											    so clicking anywhere on the row opens the notebook. */}
+											<MentionText inert>{nb.title}</MentionText>
+										</button>
+									)}
+								</li>
+							);
+						})}
 					</ul>
 				</div>
 
@@ -128,23 +135,33 @@ export function LeftRail({
 					<div className="rail-section">
 						<div className="rail-label">Contents</div>
 						<ul className="rail-list outline-list">
-							{outline.map((item) => (
-								<li key={`${item.cellId}-${item.anchor}`}>
-									<button
-										type="button"
-										className={`outline-item kind-${item.kind} ${activeAnchor === item.anchor ? "outline-active" : ""}`}
-										style={{ paddingLeft: `${0.625 + (item.level - 1) * 0.75}rem` }}
-										onClick={() => onNavigate(item)}
-									>
-										<span className="outline-text">{item.text.replace(/\$/g, "")}</span>
-										{item.threadCount ? (
-											<span className="thread-badge" title={`${item.threadCount} in thread`}>
-												{item.threadCount}
+							{outline.map((item) => {
+								// Outline labels are the first 60 chars of the cell, so a completed
+								// reference can survive. Parse the raw label (stripping $ would
+								// corrupt a path); references are inert chips inside the button.
+								const hasMention = sourceMentions(item.text).length > 0;
+								const indent = `${0.625 + (item.level - 1) * 0.75}rem`;
+								const active = activeAnchor === item.anchor;
+								return (
+									<li key={`${item.cellId}-${item.anchor}`}>
+										<button
+											type="button"
+											className={`outline-item kind-${item.kind} ${active ? "outline-active" : ""}`}
+											style={{ paddingLeft: indent }}
+											onClick={() => onNavigate(item)}
+										>
+											<span className="outline-text">
+												{hasMention ? <MentionText inert>{item.text}</MentionText> : item.text.replace(/\$/g, "")}
 											</span>
-										) : null}
-									</button>
-								</li>
-							))}
+											{item.threadCount ? (
+												<span className="thread-badge" title={`${item.threadCount} in thread`}>
+													{item.threadCount}
+												</span>
+											) : null}
+										</button>
+									</li>
+								);
+							})}
 						</ul>
 					</div>
 				)}
@@ -153,7 +170,7 @@ export function LeftRail({
 			<div className="rail-foot">
 				<button type="button" className="rail-sources" onClick={onBrowseSources}>
 					<FolderOpen size={15} />
-					<span>Course files</span>
+					<span>Workspace files</span>
 					{sourceCount !== null && <span className="rail-count">{sourceCount}</span>}
 				</button>
 				<ThemeToggle />

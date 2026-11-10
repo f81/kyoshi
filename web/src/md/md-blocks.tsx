@@ -17,6 +17,8 @@ import type { ExtraProps } from "streamdown";
 import { renderMermaid } from "./mermaid-render";
 import { MermaidError } from "./mermaid-error";
 import { useSourceOpen } from "../source-context";
+import { MentionLinkLabel, MentionPreviews, MentionText, SourceMentionLink } from "../components/SourceMentions";
+import { sourceHrefPath } from "./mentions";
 
 // ─── The one affordance: the hover-reveal corner copy ────────────────────────
 
@@ -133,7 +135,12 @@ function MermaidInline({ chart }: { chart: string }) {
 		);
 	}
 	if (error !== null) {
-		return <MermaidError chart={chart} error={error} retry={() => setAttempt((a) => a + 1)} />;
+		return (
+			<>
+				<MermaidError chart={chart} error={error} retry={() => setAttempt((a) => a + 1)} />
+				<MentionPreviews text={chart} />
+			</>
+		);
 	}
 	return (
 		<div data-testid="md-mermaid" data-streamdown="mermaid" className="group/md relative my-4">
@@ -145,6 +152,7 @@ function MermaidInline({ chart }: { chart: string }) {
 			<div className="absolute top-0 right-0 flex items-start gap-0.5">
 				<CopyCorner getText={() => chart} label="Copy diagram source" />
 			</div>
+			<MentionPreviews text={chart} />
 		</div>
 	);
 }
@@ -160,9 +168,10 @@ export function MarkdownCode(props: ComponentProps<"code"> & ExtraProps) {
 
 	// Inline code: no data-block (the pre handler stamps block fences only).
 	if (!("data-block" in props)) {
+		const inline = typeof children === "string" ? children : typeof children === "number" ? String(children) : null;
 		return (
 			<code className={"md-inline-code " + (className ?? "")} data-streamdown="inline-code" {...rest}>
-				{children}
+				{inline === null ? children : <MentionText>{inline}</MentionText>}
 			</code>
 		);
 	}
@@ -187,20 +196,20 @@ export function MarkdownCode(props: ComponentProps<"code"> & ExtraProps) {
 				startLine={startLine !== undefined && startLine >= 1 ? startLine : undefined}
 				lineNumbers={lineNumbers}
 			/>
+			<MentionPreviews text={source} />
 		</div>
 	);
 }
 
 // ─── Callouts (the Streamdown `blockquote` override) ──────────────────────────
 
-/** GitHub-style alert markers — the syntax the models already know from a
- *  million READMEs. Kyoshi accepts any `[!kind]` (the teacher prompt uses
- *  [!definition] and friends) and boxes them identically with an uppercase
- *  label; the marker line must never leak as text. */
-const ALERT_MARKER_RE = /^\[!([a-z-]+)\][ \t]*(?:\n|$)/i;
+/** Obsidian/GitHub alert markers, including the teacher's custom kinds.
+ * The rest of the first line is an optional Markdown title. */
+const ALERT_MARKER_RE = /^\[!([a-z-]+)\][ \t]*/i;
 
 export interface ParsedAlert {
 	kind: string;
+	title: ReactNode;
 	/** The blockquote children with the marker line stripped — prose intact. */
 	children: ReactNode;
 }
@@ -216,9 +225,8 @@ function markdownTag(el: React.ReactElement): string | null {
 	return node?.tagName ?? null;
 }
 
-/** Pure: does this blockquote open with a GitHub alert marker? Returns the
- *  kind and the children with the marker line removed. Non-alert
- *  blockquotes pass through untouched. */
+/** Strip the marker and separate the title from the body at the first line
+ * break, retaining rendered inline Markdown (including math) in both. */
 export function parseAlertMarker(children: ReactNode): ParsedAlert | null {
 	const list = Array.isArray(children) ? children : [children];
 	const para = list.find(significant);
@@ -230,23 +238,29 @@ export function parseAlertMarker(children: ReactNode): ParsedAlert | null {
 	const match = ALERT_MARKER_RE.exec(lead);
 	if (!match) return null;
 	const kind = match[1]!.toLowerCase();
-	const stripped = lead.slice(match[0].length);
-	// Rebuild the paragraph without the marker line; drop it entirely when
-	// the marker stood alone.
+	const title: ReactNode[] = [];
+	const body: ReactNode[] = [];
 	const leadIdxInner = innerList.indexOf(lead);
-	const hasFollowing = innerList.some((c, i) => i > leadIdxInner && significant(c));
-	let rebuiltPara: ReactNode = null;
-	if (stripped.trim() !== "" || hasFollowing) {
-		let rest = innerList.map((c) => (c === lead ? (stripped === "" ? null : stripped) : c));
-		if (stripped === "") {
-			// the hard-break <br> that ended the marker line is now leading junk
-			while (rest.length && (rest[0] === null || (isValidElement(rest[0]) && markdownTag(rest[0]) === "br"))) rest = rest.slice(1);
+	let inBody = false;
+	for (let i = leadIdxInner; i < innerList.length; i++) {
+		const part = i === leadIdxInner ? lead.slice(match[0].length) : innerList[i];
+		if (inBody) {
+			body.push(part);
+		} else if (isValidElement(part) && markdownTag(part) === "br") {
+			inBody = true;
+		} else if (typeof part === "string" && part.includes("\n")) {
+			const end = part.indexOf("\n");
+			title.push(part.slice(0, end));
+			body.push(part.slice(end + 1));
+			inBody = true;
+		} else {
+			title.push(part);
 		}
-		rebuiltPara = cloneElement(para, {}, ...rest);
 	}
+	const rebuiltPara = body.some(significant) ? cloneElement(para, {}, ...body) : null;
 	const leadIdx = list.indexOf(para);
 	const restChildren = [...list.slice(0, leadIdx), ...(rebuiltPara ? [rebuiltPara] : []), ...list.slice(leadIdx + 1)];
-	return { kind, children: restChildren };
+	return { kind, title: title.some(significant) ? title : null, children: restChildren };
 }
 
 /** The callout card: a 0.75rem-radius card on the tokens, with a 12px
@@ -272,6 +286,7 @@ export function MarkdownBlockquote(props: ComponentProps<"blockquote"> & ExtraPr
 			data-alert-kind={alert.kind}
 			className="w-fit max-w-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
 		>
+			{alert.title && <div className="md-callout-title">{alert.title}</div>}
 			{alert.children}
 		</div>
 	);
@@ -320,6 +335,10 @@ export function MathDisplay(props: ComponentProps<"span"> & ExtraProps) {
 export function MarkdownA(props: ComponentProps<"a"> & ExtraProps) {
 	const { children, className, node, href, ...rest } = props;
 	const openSource = useSourceOpen();
+	// Picker references are `/source/<encoded>` with no fragment; the shared
+	// link component owns their click handling (and row-action isolation).
+	const mention = sourceHrefPath(href);
+	if (mention !== null) return <SourceMentionLink path={mention}>{children}</SourceMentionLink>;
 	if (href?.startsWith("/source/")) {
 		const rest2 = href.slice("/source/".length);
 		const hash = rest2.indexOf("#");
@@ -336,13 +355,13 @@ export function MarkdownA(props: ComponentProps<"a"> & ExtraProps) {
 					openSource(path, fragment);
 				}}
 			>
-				{children}
+				<MentionLinkLabel>{children}</MentionLinkLabel>
 			</button>
 		);
 	}
 	return (
 		<a className={className} href={href} target="_blank" rel="noreferrer" {...rest}>
-			{children}
+			<MentionLinkLabel>{children}</MentionLinkLabel>
 		</a>
 	);
 }

@@ -1,17 +1,9 @@
-/* Cell chrome shared by every kind: frame, gutter, hover toolbar, section
- * labels, activity line and threads. Kind-specific styles live beside each
- * view in ./<kind>/<kind>.css. */
+/* Cell chrome shared by every kind: frame, number chip, hover toolbar,
+ * section labels, activity line and threads. Kind-specific styles live beside
+ * each view in ./<kind>/<kind>.css. */
 .cell {
 	position: relative;
-	display: flex;
-	align-items: baseline;
 	padding: 1.5rem 0;
-}
-/* Gutter sits in the flex row so it shares the first text baseline of the
- * body (prompt label, activity line, heading…), not a fixed box offset. */
-.cell-body {
-	flex: 1;
-	min-width: 0;
 }
 .cells > div + div > .cell,
 .cells > div + .pending-cell {
@@ -24,22 +16,24 @@
 	text-transform: uppercase;
 	color: var(--section-label);
 }
-.cell-gutter {
-	flex: none;
-	width: 2.25rem;
-	margin-left: -2.75rem;
-	margin-right: 0.5rem;
-	text-align: right;
+/* Floated into the first line of the view (label row or prose) so it lives
+ * inside the cell's box; it yields its corner to the hover toolbar. */
+.cell-number {
+	float: right;
+	margin-left: 0.75rem;
 	font-family: var(--font-mono);
 	font-size: 11px;
+	font-weight: 400;
+	letter-spacing: 0;
+	text-transform: none;
 	color: var(--dot);
 	font-variant-numeric: tabular-nums;
 	user-select: none;
+	transition: opacity 0.15s;
 }
-@media (max-width: 1180px) {
-	.cell-gutter {
-		display: none;
-	}
+.cell:hover .cell-number,
+.cell:focus-within .cell-number {
+	opacity: 0;
 }
 .cell-toolbar {
 	position: absolute;
@@ -123,4 +117,30 @@
 }
 .thread-footer {
 	padding-top: 0.125rem;
+}
+
+.cell-revision-status {
+	position: sticky;
+	top: 4rem;
+	z-index: 2;
+	display: flex;
+	align-items: flex-start;
+	gap: 0.6rem;
+	padding: 0.7rem 0.85rem;
+	margin-bottom: 1rem;
+	border: 1px solid var(--line);
+	border-radius: 0.65rem;
+	background: var(--raise);
+	color: var(--mut2);
+	font-size: 12px;
+}
+.cell-revision-status > svg { flex-shrink: 0; margin-top: 0.15rem; }
+.cell-revision-status strong { color: var(--strong); font-weight: 600; }
+.cell-revision-request { margin-top: 0.2rem; overflow-wrap: anywhere; }
+.cell-revision-detail { margin-top: 0.4rem; color: var(--mut); }
+.cell-edit-passage { background: var(--selected); border-radius: 0.25rem; }
+.cell-revision-spinner { animation: cell-revision-spin 1s linear infinite; }
+@keyframes cell-revision-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+	.cell-revision-spinner { animation: none; }
 }

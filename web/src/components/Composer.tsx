@@ -1,15 +1,21 @@
-/** The composer: Enter sends, Shift+Enter newline; the textarea grows with
- * its content; while a turn runs Send becomes Stop (/abort); a 409 shows
- * `Kyoshi is still answering` inline; the ask anchor renders as a quoted
- * "Replying to [n]" block; the agent toolbar (model, effort, fast) sits
- * under the input. The draft text is owned by the caller so the empty
+/** The composer: Enter sends, Shift+Enter newline; the input grows with
+ * its content and shows picked files as filename chips; while a turn runs
+ * Send becomes Stop (/abort); a 409 shows `Kyoshi is still answering`
+ * inline; quoted asks revise a cell in place;
+ * parent-only anchors continue older threads. The agent toolbar sits
+ * under the input. The draft is owned by the caller so the empty
  * state can prefill it. */
 import { useLayoutEffect, useState, type KeyboardEvent, type RefObject } from "react";
 import { ArrowUp, Square, X } from "lucide-react";
 import type { AgentStatus, CellId } from "@shared/types";
+import { AGENT_NOT_CONFIGURED } from "@shared/workspace-agent";
 import { postAbort, postPrompt } from "../api";
-import { clip, type AskAnchor } from "../ask";
+import { type AskAnchor } from "../ask";
 import { AgentControls } from "./AgentControls";
+import type { RevisionSubmission } from "../cells/CellRevision";
+import { useFileMentions } from "./FileMentions";
+import { MentionInput, type MentionInputHandle } from "./MentionInput";
+import { MentionText } from "./SourceMentions";
 
 export function Composer({
 	notebookId,
@@ -25,11 +31,13 @@ export function Composer({
 	agent,
 	agentError,
 	onAgent,
+	onRevisionSubmission,
+	onNeedAgent,
 }: {
 	notebookId: string;
 	text: string;
 	setText: (text: string) => void;
-	inputRef: RefObject<HTMLTextAreaElement | null>;
+	inputRef: RefObject<MentionInputHandle | null>;
 	anchor: AskAnchor | null;
 	/** Map of cellId → 1-based top-level index for the anchor label. */
 	indexOfCell: Map<CellId, number>;
@@ -41,21 +49,18 @@ export function Composer({
 	agent: AgentStatus | null;
 	agentError: string | null;
 	onAgent: (agent: AgentStatus) => void;
+	onRevisionSubmission: (submission: RevisionSubmission | null) => void;
+	/** Called when a send fails because the workspace has no agent yet. */
+	onNeedAgent: () => void;
 }) {
 	const [conflict, setConflict] = useState(false);
 	const [busy, setBusy] = useState(false);
-
-	// Grow with content up to the CSS max-height.
-	useLayoutEffect(() => {
-		const el = inputRef.current;
-		if (!el) return;
-		el.style.height = "auto";
-		el.style.height = `${el.scrollHeight}px`;
-	}, [text, inputRef]);
+	const [sendError, setSendError] = useState<string | null>(null);
+	const mentions = useFileMentions(text, inputRef);
 
 	// Typing a reply to an anchor should not need an extra click.
 	useLayoutEffect(() => {
-		if (anchor) inputRef.current?.focus();
+		if (anchor) inputRef.current?.focus({ preventScroll: true });
 	}, [anchor, inputRef]);
 
 	const send = async () => {
@@ -63,6 +68,9 @@ export function Composer({
 		if (!body || running || busy || modeSaving) return;
 		setBusy(true);
 		setConflict(false);
+		setSendError(null);
+		const revision = anchor?.quote ? { cellId: anchor.quote.cellId, quote: anchor.quote.text, request: body } : null;
+		if (revision) onRevisionSubmission(revision);
 		try {
 			await postPrompt(notebookId, {
 				text: body,
@@ -71,15 +79,23 @@ export function Composer({
 			});
 			setText("");
 			onClearAnchor();
-			if (anchor) {
+			if (revision) onRevisionSubmission(null);
+			if (anchor && !anchor.quote) {
 				// Scroll to the thread the reply joined.
 				document
 					.getElementById(`cell-${anchor.parentId}`)
 					?.scrollIntoView({ behavior: "smooth", block: "start" });
 			}
 		} catch (err) {
-			if (err && typeof err === "object" && "status" in err && typeof err.status === "number" && err.status === 409) setConflict(true);
-			else throw err;
+			const noAgent = !!err && typeof err === "object" && "error" in err && err.error === AGENT_NOT_CONFIGURED;
+			const conflict = !noAgent && !!err && typeof err === "object" && "status" in err && err.status === 409;
+			const message = noAgent
+				? "Choose an agent in workspace settings first. Your draft is still here."
+				: conflict ? "Kyoshi is still answering. Try again when it finishes." : "Couldn’t send your question. Your draft is still here; try again.";
+			setConflict(conflict);
+			setSendError(conflict ? null : message);
+			if (revision) onRevisionSubmission({ ...revision, error: message });
+			if (noAgent) onNeedAgent();
 		} finally {
 			setBusy(false);
 		}
@@ -89,7 +105,8 @@ export function Composer({
 		void postAbort(notebookId).catch(() => {});
 	};
 
-	const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+	const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+		if (mentions.onKeyDown(e)) return;
 		if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
 			e.preventDefault();
 			if (running) {
@@ -102,40 +119,49 @@ export function Composer({
 	};
 
 	const anchorIndex = anchor ? indexOfCell.get(anchor.parentId) : undefined;
-	const anchorText = anchor?.quote ? clip(anchor.quote.text.replace(/\s+/g, " "), 140) : null;
+	// The quote keeps its exact source text so completed references parse and
+	// copy faithfully; CSS clamps it to one ellipsized line.
+	const anchorText = anchor?.quote?.text ?? null;
 
 	return (
 		<div className={`composer chrome ${docked ? "composer-docked" : "composer-hero"}`}>
 			{conflict && <div className="composer-note composer-conflict">Kyoshi is still answering</div>}
+			{sendError && <div className="composer-note" role="alert">{sendError}</div>}
 			{modeSaving && (
 				<div className="composer-note" role="status">
 					Saving ADHD mode before your next reply…
 				</div>
 			)}
 			<div className="composer-box">
+				{mentions.menu}
 				{anchor && (
 					<div className="composer-anchor">
 						<div className="composer-anchor-body">
 							<div className="composer-anchor-label">
-								{anchor.quote ? "Asking about" : "Replying in thread"} {anchorIndex !== undefined ? `[${anchorIndex}]` : ""}
+								{anchor.quote ? "Revise in place" : "Replying in thread"} {anchorIndex !== undefined ? `[${anchorIndex}]` : ""}
 							</div>
-							{anchorText && <div className="composer-anchor-quote">{anchorText}</div>}
+							{anchorText && (
+								<div className="composer-anchor-quote">
+									<MentionText>{anchorText}</MentionText>
+								</div>
+							)}
 						</div>
-						<button type="button" className="icon-btn" aria-label="Cancel reply" title="Cancel (Esc)" onClick={onClearAnchor}>
+						<button type="button" className="icon-btn" aria-label="Cancel question" title="Cancel (Esc)" onClick={onClearAnchor}>
 							<X size={15} />
 						</button>
 					</div>
 				)}
 				<div className="composer-row">
-					<textarea
+					<MentionInput
 						ref={inputRef}
+						{...mentions.inputProps}
 						className="composer-input"
-						rows={1}
-						placeholder={anchor ? "Ask a follow-up…" : docked ? "Ask a follow-up, or request a new lesson…" : "Ask for a lesson, an explanation, or a practice set…"}
+						placeholder={anchor?.quote ? "What should be clearer here?" : anchor ? "Ask a follow-up…" : docked ? "Ask a follow-up, or request a new lesson…" : "Ask for a lesson or practice… Type @ to mention a file"}
 						value={text}
-						onChange={(e) => {
-							setText(e.target.value);
+						onChange={(next) => {
+							setText(next);
 							setConflict(false);
+							setSendError(null);
 						}}
 						onKeyDown={onKeyDown}
 					/>
@@ -165,7 +191,7 @@ export function Composer({
 				/>
 			</div>
 			<div className="composer-hint">
-				<kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · select text in any cell to ask about it
+				<kbd>@</kbd> to mention a file · <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · {anchor?.quote ? "revises this cell without adding a thread" : "select text in any cell to clarify it in place"}
 			</div>
 		</div>
 	);

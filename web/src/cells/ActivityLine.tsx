@@ -5,6 +5,7 @@
  * turn that has produced no cell yet. */
 import { useState } from "react";
 import type { Turn } from "@shared/types";
+import { MentionText } from "../components/SourceMentions";
 
 export function ActivityLine({ turn, thinking }: { turn: Turn; thinking: boolean }) {
 	const [open, setOpen] = useState(false);
@@ -16,7 +17,11 @@ export function ActivityLine({ turn, thinking }: { turn: Turn; thinking: boolean
 			<div className="activity-line activity-thinking" role="status">
 				<span className="running-dot" />
 				<span>Thinking…</span>
-				{latest && <span className="activity-latest">{latest.label}</span>}
+				{latest && (
+					<span className="activity-latest">
+						<MentionText>{latest.label}</MentionText>
+					</span>
+				)}
 			</div>
 		);
 	}
@@ -33,7 +38,9 @@ export function ActivityLine({ turn, thinking }: { turn: Turn; thinking: boolean
 			{open && (
 				<ul className="activity-list">
 					{items.map((a) => (
-						<li key={a.toolCallId}>{a.label}</li>
+						<li key={a.toolCallId}>
+							<MentionText>{a.label}</MentionText>
+						</li>
 					))}
 				</ul>
 			)}

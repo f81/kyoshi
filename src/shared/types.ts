@@ -3,6 +3,7 @@
 import type { ContentCell } from "./cells/content.ts";
 import type { PromptCell } from "./cells/prompt.ts";
 import type { QuestionCell } from "./cells/question.ts";
+import type { TensorCell } from "./cells/tensor.ts";
 
 /** "c_" + Date.now().toString(36) + "_" + 6 random hex; notebook ids use "nb_" + same. */
 export type CellId = string;
@@ -36,14 +37,16 @@ export interface AgentPrefs {
 	fast?: boolean;
 }
 
-/** One selectable model from omp's catalog. `efforts` is empty for models without thinking levels. */
+/** One model advertised by the connected agent. */
 export interface AgentModel extends AgentModelRef {
 	name: string;
 	efforts: string[];
 }
 
-/** Live omp state for a notebook, as read from `get_state`. */
+/** Live state for a notebook's connected agent. */
 export interface AgentStatus {
+	/** Controls supported by the connected agent. */
+	capabilities?: { models: boolean; thinking: boolean; fast: boolean };
 	model: (AgentModelRef & { name: string }) | null;
 	/** null when the live model has no thinking level. */
 	thinking: string | null;
@@ -55,7 +58,7 @@ export interface AgentStatus {
 	defaults: AgentDefaults;
 }
 
-/** Workspace-wide defaults from .kyoshi/config.json. `model` is "provider/id" or null for omp's own default. */
+/** Workspace defaults; model is an agent provider followed by its opaque model id. */
 export interface AgentDefaults {
 	model: string | null;
 	thinking: string;
@@ -65,8 +68,13 @@ export interface Turn {
 	id: string;
 	kind: "prompt" | "answers";
 	parentId?: CellId;
+	/** An Ask revision updates this existing cell instead of creating a thread. */
+	edit?: { cellId: CellId; quote?: string; request: string; updated?: boolean };
+	/** An answers turn reports this answered question cell; its cells are placed right below it. */
+	after?: CellId;
 	status: "running" | "completed" | "aborted" | "error";
 	error?: string;
+	/** Legacy (whole-set answers turns): every question of this turn was reported. */
 	answersReported?: boolean;
 	activity: {
 		toolCallId: string;
@@ -84,11 +92,12 @@ export interface CellBase {
 }
 
 /** Every cell kind; each is defined in `src/shared/cells/<kind>.ts`. */
-export type Cell = PromptCell | ContentCell | QuestionCell;
+export type Cell = PromptCell | ContentCell | QuestionCell | TensorCell;
 
 export type ServerEvent =
 	| { type: "snapshot"; notebook: Notebook }
-	| { type: "cell"; cell: Cell }
+	/** `after` is the preceding cell in notebook order (null = first); clients insert new cells there. */
+	| { type: "cell"; cell: Cell; after?: CellId | null }
 	| { type: "turn"; turn: Turn }
 	| { type: "meta"; meta: NotebookMeta }
 	| { type: "agent"; agent: AgentStatus };

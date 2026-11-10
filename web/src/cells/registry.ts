@@ -11,9 +11,12 @@ import type { Cell } from "@shared/types";
 import { ContentView } from "./content/ContentView";
 import { PromptView } from "./prompt/PromptView";
 import { QuestionView } from "./question/QuestionView";
+import { TensorView } from "./tensor/TensorView";
 
 export interface CellViewProps<C extends Cell> {
 	cell: C;
+	/** 1-based top-level index; render it with `<CellNumber>` (undefined in threads). */
+	number?: number;
 	/** Error of the cell's turn, when it failed (shown by kinds that care). */
 	turnError?: string;
 }
@@ -22,6 +25,7 @@ export const cellViews: { [K in CellKind]: ComponentType<CellViewProps<CellOf<K>
 	prompt: PromptView,
 	content: ContentView,
 	question: QuestionView,
+	tensor: TensorView,
 };
 
 /** The view for `cell`'s kind (TS can't correlate the indexed lookup itself). */

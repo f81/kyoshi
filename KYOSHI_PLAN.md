@@ -1,53 +1,25 @@
-# Kyoshi: a per-workspace notebook teacher on top of oh-my-pi
+# Kyoshi: a per-workspace notebook teacher with configurable ACP agents
 
 ## Context
 Build `kyoshi`, a global Bun CLI. `kyoshi init` creates `.kyoshi/` in the current folder. `kyoshi serve` starts a local web app where the learner talks to a teacher agent. The conversation is a **notebook of cells**, not a chat log:
 - The agent writes lessons, examples and practice questions as markdown cells, with first-class KaTeX.
-- An outline lets the learner jump to any earlier cell and ask about it, or about a selected passage. The answer is threaded inline under that cell.
+- An outline lets the learner jump to any earlier cell and ask about it, or about a selected passage. Ask integrates the clarification into the relevant passage of that existing cell; it does not append a reply or create a thread.
 
-The agent is `omp` (oh-my-pi v18.14.0, at `~/.local/bin/omp`), driven through `omp --mode rpc`. Its retrieval sources are the files in the workspace folder (lecture notes, PDFs).
+Kyoshi has no default agent or preferred harness. Each workspace chooses an ACP command in `.kyoshi/config.json` (`agentCommand`, `null` until chosen): picked from Kyoshi's own agent list (`agents.json`) in the web app (only agents already installed on this machine can be chosen; Kyoshi never installs or downloads agents), set with `kyoshi init --agent "<command>"`, or typed as any ACP command (e.g. `opencode acp`, `grok agent stdio`, `omp acp`). The agent retrieves course material from the workspace folder. Commands and quoted arguments are launched directly, not interpreted as shell scripts.
 
 What to take from each source:
-- **mcpq** (`/Users/julian/Documents/mcpq/mcpq.py`): the per-folder state model, the math short-answer grader, and the question-writing doctrine.
-- **learnharness** (`/Users/julian/Documents/learnharness`): the Streamdown + KaTeX pipeline and the teacher prompt corpus.
-- **Portfolio** (`/Users/julian/Documents/portfolio-hugo`): visual design, fonts and tokens.
-
-The repo is `/Users/julian/Documents/kyoshi`, currently empty.
+- **mcpq** (`mcpq.py`): the per-folder state model, the math short-answer grader, and the question-writing doctrine.
+- **learnharness**: the Streamdown + KaTeX pipeline and the teacher prompt corpus.
+- **Portfolio** (`portfolio-hugo`): visual design, fonts and tokens.
 
 ## Verified facts this plan relies on
 
-**omp CLI flags.** `omp --help` lists:
-- `--mode=rpc`, `--cwd`, `--session-dir`
-- `--system-prompt=<text|file>`, `--append-system-prompt`
-- `--tools=<csv>`, `-e/--extension`, `--no-extensions` (explicit `-e` paths still load)
-- `--no-skills`, `--no-rules`, `--no-lsp`, `--no-title`
-- `--model`, `--thinking=off|minimal|low|medium|high|xhigh|max|auto`
-- `--approval-mode=…|yolo`, `--allow-home`
+**ACP compatibility.** The installed OMP 18.16.0 and OpenCode 2.2.2 both accept ACP v1 `initialize`, `session/new`, and `session/load`. Their model and thinking selectors are advertised through `configOptions`; model IDs are opaque strings and may contain slashes. Kyoshi uses the official `@agentclientprotocol/sdk` stable v1 entrypoint. Grok uses `grok agent stdio`; initialization and session creation are verified with four advertised models and thinking controls.
 
-**RPC probe.** Command: `printf '{"id":"1","type":"get_state"}\n' | omp --mode rpc --no-session --no-title --tools read,grep,glob,task,web_search`.
-- The first line was `{"type":"ready","protocolVersion":1,…,"maxFrameBytes":1048576,…}`.
-- The reply was `{"id":"1","type":"response","command":"get_state","success":true,"data":{…}}`.
-- `data.dumpTools` names were exactly `read, grep, glob, task, web_search`.
-- Without `--no-extensions`, the user's global extensions emit `extension_ui_request` frames (`setStatus`, `setWidget`).
+**Notebook tools.** ACP sessions receive an MCP stdio server named `kyoshi`. Its bridge calls an authenticated loopback server in the Kyoshi process, where tools create questions, record grading feedback, show tensor diagrams, and stage Ask revisions. No agent-specific extension or private RPC protocol is required.
 
-**RPC protocol** (`omp://rpc.md`):
-- Commands go to stdin as one JSON object per line. An optional `id` is echoed back.
-- `prompt {message}` gets a `response` ack, then exactly one `{"type":"prompt_result","id","agentInvoked":true,"status":"completed"|"aborted"|"error","error?":{message}}`. The exception is when the ack itself has `data.agentInvoked:false`.
-- `abort`.
-- `open_session {sessionDir}` continues the newest session in that directory, or creates one. It returns `{sessionId,sessionFile,resumed}`.
-- `set_event_filter {events:null, messageUpdates:"delta"}`.
-- `set_host_tools {tools:[{name,label,description,parameters(JSON Schema)}]}`.
-- Host tools: omp sends `host_tool_call {id,toolCallId,toolName,arguments}`; the host replies `host_tool_result {id,result:{content:[{type:"text",text}]},isError?}`; omp may send `host_tool_cancel {targetId}`.
-- Events:
-  - `message_update {assistantMessageEvent:{type:"text_delta"|"thinking_delta"|…,delta}}`
-  - `message_end {message}`
-  - `tool_execution_start {toolCallId,toolName,args}`
-  - `tool_execution_end {toolCallId,toolName,isError?}`
-  - `agent_end`
+**Agent list.** `agents.json` was seeded from the ACP registry (`cdn.agentclientprotocol.com/registry/v1/latest/registry.json`, 45 agents) and the agents page (`agentclientprotocol.com/get-started/agents`, adding 27 agents absent from the registry, with commands where the page gives them), plus omp; Kyoshi no longer reads either source. Registry distributions are `npx` (an npm package and args), `uvx` (a Python package and args), or `binary` (per-platform `{archive, cmd, args?, env?, sha256?}` keyed `darwin-aarch64`, `linux-x86_64`, `windows-x86_64`, …). Kyoshi uses only the launch fields (`npx.bin`, a binary target's `cmd` basename, `args`, `env`); `archive` and `sha256` are informational. Verified: `grok agent stdio`, `mcode acp`, `omp acp` answer ACP `initialize`.
 
-**Agent discovery** (`omp://task-agent-discovery.md:154-158`, `omp://extension-loading.md:213-223`):
-- Each explicit `-e <dir>` extension root contributes `<dir>/agents/*.md`, even under `--no-extensions`.
-- A directory root resolves `index.ts` first.
 
 **mcpq grader** (`mcpq.py:1337-1880`, the `MATH_JS` raw string):
 - It is an IIFE: `const MQ = (() => { … return {parse, describe, grade, keys, keyTex, checkKey, logName, evaluate, tex, toPy, valueTex, MathError}; })();`. It has no DOM dependency.
@@ -71,18 +43,18 @@ The repo is `/Users/julian/Documents/kyoshi`, currently empty.
 - Look: a 48rem column, no shadows, 0.75rem-radius cards with a 1px `--card-border`, a 70px grid background (`layouts/partials/grid-background.html`), uppercase 12px section labels with `0.1em` tracking, and 600-weight titles with `-0.025em` tracking.
 
 ## Approach
-Runtime is Bun ≥1.2 with a `#!/usr/bin/env bun` shebang, and nothing else. The package is installed globally (`bun add -g kyoshi`, or `bun link` from the repo). Do the steps in order; each one leaves `bun test` green.
+Runtime is Bun ≥1.2 with a `#!/usr/bin/env bun` shebang, and nothing else. The package is published as `@f81/kyoshi` (the unscoped `kyoshi` npm name belongs to an unrelated project) and installed globally (`bun add -g @f81/kyoshi`, or `bun link` from the repo); the command is `kyoshi` either way. Do the steps in order; each one leaves `bun test` green.
 
 ### 1. Repo skeleton and package
 - **`package.json`:**
-  - `"name":"kyoshi"`, `"type":"module"`, `"bin":{"kyoshi":"bin/kyoshi.ts"}`, `"files":["bin","src","omp","dist/web"]`.
-  - Scripts: `"dev:web":"vite --config web/vite.config.ts"`, `"build:web":"vite build --config web/vite.config.ts"`, `"test":"bun test"`, `"prepublishOnly":"bun run build:web"`.
-  - Dependencies: `react@^19`, `react-dom@^19`, `streamdown@^2.5`, `@streamdown/math@^1.0.2`, `@streamdown/code@^1.1.1`, `@streamdown/cjk@^1.0.3`, `remark-breaks@^4`, `katex`, `mermaid@^11`, `mdast-util-from-markdown@2.0.3`, `mdast-util-math@3.0.0`, `micromark-extension-math@3.1.0`, `lucide-react`.
-  - Dev dependencies: `vite`, `@vitejs/plugin-react`, `tailwindcss@^4`, `@tailwindcss/vite`, `typescript`, `@types/bun`, `@types/react`, `@types/react-dom`.
-  - Copy the `katex` pin/`overrides` block from `/Users/julian/Documents/learnharness/package.json`, which pins katex 0.18.2 for `@streamdown/math`.
+  - `"name":"@f81/kyoshi"`, `"type":"module"`, `"bin":{"kyoshi":"bin/kyoshi.ts"}`, `"files":["bin","src","prompts","dist/web"]`, `"engines":{"bun":">=1.2"}`, `"publishConfig":{"access":"public"}`, plus `repository`/`homepage`/`bugs` pointing at `github.com/f81/kyoshi`.
+  - Scripts: `"dev:web":"vite --config web/vite.config.ts"`, `"build:web":"vite build --config web/vite.config.ts"`, `"typecheck":"tsc -p ."`, `"test":"bun test"`, `"prepack":"bun run build:web"` (so both `bun pm pack` and `bun publish` ship a fresh `dist/web`).
+  - Dependencies: only `@agentclientprotocol/sdk` — the one package the server imports at runtime. Everything the web app uses is bundled into `dist/web` at pack time, so it is a dev dependency.
+  - Dev dependencies: `vite`, `@vitejs/plugin-react`, `tailwindcss@^4`, `@tailwindcss/vite`, `typescript`, `@types/bun`, `@types/react`, `@types/react-dom`, and the web bundle's `react@^19`, `react-dom@^19`, `streamdown@^2.5`, `@streamdown/math@^1.0.2`, `@streamdown/code@^1.1.1`, `@streamdown/cjk@^1.0.3`, `remark-breaks@^4`, `katex`, `mermaid@^11`, `mdast-util-from-markdown@2.0.3`, `mdast-util-gfm`, `mdast-util-math@3.0.0`, `micromark-extension-gfm`, `micromark-extension-math@3.1.0`, `yaml`, `lucide-react`.
+  - Keep the `katex` pin and `"overrides":{"katex":"$katex"}`, which pins katex 0.18.2 for `@streamdown/math`.
 - **`tsconfig.json`:** strict, `moduleResolution:"bundler"`, `jsx:"react-jsx"`, path alias `@shared/*` → `src/shared/*`.
 - **`bin/kyoshi.ts`:** the shebang, then `import { main } from "../src/cli/main.ts"; process.exit(await main(process.argv.slice(2)));`.
-- **`.gitignore`:** `node_modules`, `dist`.
+- **`.gitignore`:** `node_modules`, `dist`, `*.tgz`, `.DS_Store`, `graphify-out`.
 
 Layout:
 ```
@@ -90,9 +62,15 @@ bin/kyoshi.ts
 src/cli/main.ts             # argv dispatch: init | serve | help | --version
 src/server/workspace.ts     # initWorkspace, findWorkspace, readConfig, lock
 src/server/store.ts         # notebook CRUD, atomic writes, markdown export
-src/server/omp.ts           # OmpProcess: spawn, framing, commands, host tools
-src/server/turns.ts         # TurnRunner: RPC events -> cells, SSE fan-out, answer batching
-src/server/tools.ts         # TOOL_DEFS + handlers (pose_question, grade_response)
+src/server/acp.ts           # AcpProcess: configured stdio agent, sessions, capability mapping
+src/server/agent-registry.ts # AgentRegistry: agents.json listing + the command each agent runs on this machine
+agents.json                 # maintained agent list, fetched from the repo's main branch
+src/server/agent.ts         # normalized transport-independent events and tool types
+src/server/mcp.ts           # protected loopback host-tool dispatch
+src/server/mcp-bridge.ts    # MCP stdio entrypoint launched by ACP agents
+src/server/turns.ts         # TurnRunner: agent events -> cells, SSE fan-out, answer batching
+src/server/mcq-verifier.ts  # verifyMcq: fresh ACP blind solve + key/explanation review
+src/server/tools.ts         # TOOL_DEFS + handlers (pose_question, grade_response, show_tensor_diagram, revise_cell)
 src/server/http.ts          # Bun.serve routes, host/origin guard, static SPA
 src/server/sources.ts       # workspace file listing + guarded raw reads
 src/shared/types.ts         # browser-safe types
@@ -100,9 +78,7 @@ src/shared/grading/mq.js    # ported mcpq MATH_JS (+ mq.d.ts)
 src/shared/grading/index.ts # gradeMcq, gradeShort, validateQuestion
 src/shared/outline.ts       # extractOutline (server export + UI)
 src/shared/math/{math-delims.ts,content-reader.ts}  # ported from learnharness
-omp/index.ts                # extension-root anchor (step 4)
-omp/agents/{librarian.md,examiner.md}
-omp/prompts/teacher.md
+prompts/teacher.md, prompts/teacher-adhd.md   # teaching instructions sent to every agent
 web/                        # Vite root: index.html, vite.config.ts, src/**, public/fonts/*.woff2
 dist/web/                   # build output served by `kyoshi serve`
 test/**                     # bun tests + fixtures
@@ -112,24 +88,24 @@ test/**                     # bun tests + fixtures
 - **`initWorkspace(dir)`** creates:
   ```
   .kyoshi/
-    .gitignore     # "*\n" (hides .kyoshi from git and from omp's gitignore-aware grep/glob)
-    config.json    # {"version":1,"model":null,"thinking":"medium","port":4777}
+    .gitignore     # "*\n" (hides .kyoshi from git and from agents' gitignore-aware search)
+    config.json    # {"version":1,"model":null,"thinking":"medium","port":4777,"agentCommand":null}
     notebooks/     # <id>.json (source of truth) + <id>.md (export)
-    sessions/      # <notebookId>/ = that notebook's omp session dir
+    sessions/      # <notebookId>/acp-session.json identifies the agent-owned conversation
   ```
-  - It is idempotent: it creates only what is missing and never overwrites `config.json`.
+  - It is idempotent: it creates only what is missing and never overwrites `config.json`, except that `--agent "<command>"` replaces the command of an existing config (other fields kept). An invalid `--agent` command fails before anything is written.
   - It prints `Initialized kyoshi workspace in <abs>/.kyoshi` or `Kyoshi workspace already exists at <abs>/.kyoshi`, and exits 0.
   - If `dir` is `$HOME` or `/`, it prints `Refusing to init in <dir>: pick a folder of course material.` and exits 1.
-  - `kyoshi init [dir]` defaults to the cwd.
+  - `kyoshi init [dir] [--agent "<command>"]` defaults to the cwd. Without `--agent`, a new workspace prints that the web app will ask for an agent.
 - **`findWorkspace(cwd)`** walks up the ancestors to the first directory containing `.kyoshi/config.json` and returns `{root, kyoshiDir, config}`. If none is found, it prints `No kyoshi workspace found. Run \`kyoshi init\` in your course folder.` and exits 1.
-- **Config:** parsed strictly. A bad JSON file or an unknown `version` is an error that names the file. A non-null `model` is passed as `--model`, and `thinking` as `--thinking`.
+- **Config:** bad JSON or an unknown `version` is an error naming the file. A missing or `null` `agentCommand` means no agent has been chosen. A present command must be a nonempty string, at most 4096 characters, with no NUL. Model/effort defaults apply only when the connected agent advertises the matching model and accepted effort; notebook overrides take precedence.
 - **Lock:** `serve` writes `.kyoshi/server.lock` = `{"pid":N,"url":"…"}`.
   - If the lock exists and `process.kill(pid, 0)` succeeds, print `kyoshi is already serving this workspace at <url>` and exit 1.
   - A stale lock is overwritten.
   - The lock is removed on SIGINT, SIGTERM and normal exit.
-- **CLI:** argv is parsed by hand, with no dependencies. Commands: `kyoshi init [dir]`, `kyoshi serve [--port N] [--open]`, `kyoshi help`, `kyoshi --version`.
+- **CLI:** argv is parsed by hand, with no dependencies. Commands: `kyoshi init [dir] [--agent "<command>"]`, `kyoshi serve [--port N] [--open]`, `kyoshi help`, `kyoshi --version`. `init` rejects `--port`/`--open`; `serve` rejects `--agent`.
 - **`serve`:**
-  - Find omp via `KYOSHI_OMP_BIN`, else `Bun.which("omp")`. If it is missing, print `omp not found on PATH. Install oh-my-pi: https://github.com/can1357/oh-my-pi` and exit 1.
+  - Start the web app without requiring any agent binary, or any agent being chosen. Agent startup is lazy and failures are shown in the UI, where the workspace agent remains editable.
   - Port: `--port`, then `config.port`. If it is taken, try the next 19.
   - Print `Kyoshi serving <root> at <url>`.
   - `--open` runs `open` on darwin and `xdg-open` elsewhere.
@@ -140,7 +116,8 @@ export type CellId = string; // "c_" + Date.now().toString(36) + "_" + 6 random 
 export interface NotebookMeta { id: string; title: string; createdAt: string; updatedAt: string }
 export interface Notebook extends NotebookMeta { version: 1; cells: Cell[]; turns: Record<string, Turn> }
 export interface Turn { id: string; kind: "prompt" | "answers"; parentId?: CellId;
-  status: "running" | "completed" | "aborted" | "error"; error?: string; answersReported?: boolean;
+  status: "running" | "completed" | "aborted" | "error"; error?: string; answersReported?: boolean /* legacy */; after?: CellId /* answered question */;
+  edit?: { cellId: CellId; quote?: string; request: string; updated?: boolean };
   activity: { toolCallId: string; tool: string; label: string; status: "running" | "done" | "error" }[] }
 interface CellBase { id: CellId; createdAt: string; turnId: string; parentId?: CellId }
 export type Cell =
@@ -159,84 +136,68 @@ export type ServerEvent =
   | { type: "snapshot"; notebook: Notebook } | { type: "cell"; cell: Cell }
   | { type: "turn"; turn: Turn } | { type: "meta"; meta: NotebookMeta };
 ```
-Threading rules:
+Cell ordering, revisions, and legacy threading:
 - `cells` is kept in insertion order.
 - A top-level cell has no `parentId`.
 - The thread of cell X is every cell with `parentId === X`, in array order, rendered under X.
-- Asking from inside a thread reuses that thread's root as `parentId`, so threads are exactly one level deep.
+- `Turn.edit` records an Ask revision's target, optional selected passage, request, and `updated:true` only after the revised source commits. The target keeps its original id, `createdAt`, `turnId`, parent, and array position.
+- Ask from a legacy thread revises that exact cell, not its root. Explicit replies using `parentId` without `quote` still reuse the thread root, so legacy threads remain one level deep.
 
-### 4. omp bridge (`src/server/omp.ts`)
-`class OmpProcess` has one instance per notebook, created lazily on that notebook's first prompt.
+### 4. ACP bridge (`src/server/acp.ts`, `agent.ts`, `mcp.ts`, `mcp-bridge.ts`)
+`AcpProcess` runs one configured stdio agent per notebook, with the workspace root as its working directory. Quoted executable paths and quoted/empty arguments are supported; shell expansion, pipelines, and environment assignments are not interpreted (use an executable wrapper or `env NAME=value agent acp` when needed).
 
-**Spawn.** `Bun.spawn` with `cwd: root` and stdin, stdout and stderr all set to `"pipe"`:
-```
-omp --mode rpc --no-title --no-extensions --no-skills --no-rules --no-lsp
-    --cwd <root> --session-dir <root>/.kyoshi/sessions/<notebookId>
-    --tools read,grep,glob,task,web_search
-    --system-prompt <pkg>/omp/prompts/teacher.md  -e <pkg>/omp
-    --approval-mode yolo  [--model <config.model>]  --thinking <config.thinking>
-```
-- `<pkg>` = `new URL("../..", import.meta.url).pathname`.
-- `yolo` is safe because every enabled tool is read-only.
+**Connection and session lifecycle:**
+- Initialize ACP v1, then create a session with the workspace `cwd` and Kyoshi's MCP stdio server. Initialization and session setup have 20-second timeouts. Startup/authentication errors include useful agent stderr; authenticate agents using their own CLI before using them in Kyoshi. The agent process gets `OMP_MCP_TIMEOUT_MS=300000` unless the environment already sets it: some agents' MCP deadline (omp's is 30 s) is shorter than MCQ verification (up to 120 s), and a timed-out `pose_question` still lands while the agent retries.
+- Store the session ID, exact command, and teaching mode in `.kyoshi/sessions/<notebookId>/acp-session.json`. Reload only when the command and mode match and the agent advertises `loadSession`; suppress replayed history so it cannot duplicate cells. A failed load is reported to the server log and creates a new session with notebook context.
+- A new session's first prompt contains the selected teaching instructions and current notebook JSON before the learner's request. This preserves visible lessons, answers, and grading when changing agents or using one without session loading. ACP has no portable system-prompt override; agent-specific system policies remain in force.
+- Text and tool updates are normalized into the turn runner's events. Only notifications for the active session and prompt can affect the running turn. Model/config updates refresh supported controls and context usage where advertised.
+- Abort sends `session/cancel`, disables notebook tools immediately, and reports an aborted turn. If the agent does not settle within five seconds, kill it before accepting another turn. Shutdown/command changes close stdin with a bounded grace period; do not delete the agent-owned transcript.
 
-**Framing:**
-- Decode stdout as UTF-8, split on `\n`, and `JSON.parse` each non-empty line.
-- Wait 20 s for `type:"ready"`. On timeout, throw `omp did not become ready: <stderr tail>`.
-- If `ready.supportedProtocolVersions` includes 2, send `{"type":"negotiate_protocol","protocolVersion":2}` first and reassemble `rpc_chunk` sequences (validated `chunkId`/`index`/`count`/`byteLength`, strict UTF-8). The model catalog exceeds v1's 1 MiB frame cap.
-- Then send these in order, awaiting each `response`:
-  1. `{"type":"set_event_filter","events":null,"messageUpdates":"delta"}`
-  2. `{"type":"open_session","sessionDir":"<same dir>"}`
-  3. `{"type":"set_host_tools","tools":TOOL_DEFS}`
-- `TurnRunner` then re-applies the notebook's `agent` overrides (`set_model`, `set_thinking_level`, `set_fast_mode`). An override omp rejects is dropped from the notebook and logged, so a removed model never blocks startup.
-- Keep a ring buffer of the last 50 stderr lines.
+**Notebook MCP tools:**
+- The agent launches `bun src/server/mcp-bridge.ts` via its standard ACP `mcpServers` list. The bridge exposes `initialize`, `tools/list`, `tools/call`, and `ping` over newline-delimited JSON-RPC.
+- A random bearer token authenticates requests to a loopback-only server. Tools dispatch into the live turn runner only during an active, uncancelled prompt. Invalid/unknown tool calls return MCP errors, not fake success.
+- Kyoshi advertises workspace-contained read-only file access and approves read/search/fetch/thought or notebook-tool permission requests once; mutating/execute requests are rejected. The file handler shares the source preview's realpath/hidden-path guard. **This is not an agent sandbox:** commands run locally with the user's permissions, and an agent may execute its own tools without consulting the client. Configure only trusted agents.
 
-**Agent controls** (model / effort / fast tier, per notebook):
-- `GET /api/notebooks/:id/agent` → `AgentStatus` from `get_state` + `get_available_thinking_levels` (starts omp).
-- `GET /api/notebooks/:id/agent/models` → `{models:[{provider,id,name,efforts}]}` from `get_available_models`, cached per process.
-- `PATCH /api/notebooks/:id/agent {model?:{provider,id}, thinking?, fast?}` → applies in that order, validates `thinking` against the live model's levels (omp accepts unknown levels silently), saves `notebook.agent`, broadcasts `{type:"agent"}`. 409 while busy.
-- `POST /api/notebooks/:id/agent/default` → writes the live model (`provider/id`) and effort to `config.json` for future spawns.
-- After every turn the runner broadcasts fresh status (context usage) over SSE.
+**Workspace agent setting:**
+- Open the header's **Workspace agent settings** gear; it works even when the current command is missing/broken, and the app opens it on load while `agentCommand` is `null`.
+- The dialog shows the current command (or "None yet"), then the **Agents** list (search box over name, id, description, and command; agents that run here first, then the rest; each row: name, version, description, the command it runs when known, and a badge — `Current`, `Ready`, `Not installed`, `No command yet`, or `Unavailable` with the reason in place of the description), then an "Or any ACP command" field with Save. Only `Current`/`Ready` rows can be chosen; choosing never installs or downloads anything. Choosing a row sends `{agentId}` and shows `Saving…` until the server answers; a list load failure shows the reason with Try again, and the custom command still works. No external icons or links load in the dialog.
+- With no agent chosen, `POST /prompt` and the notebook agent routes return 409 `agent_not_configured` before creating a turn or cell; the composer keeps the draft and opens the picker. MCQ verification with no agent fails closed.
+- `GET /api/workspace/settings` returns `{agentCommand}` (`null` until chosen). `PATCH` accepts `{agentCommand}` or `{agentId}`; it validates the command (or looks up the listed agent's command, refusing one that isn't installed), closes idle agents, atomically preserves other config fields, and applies the new command across all workspace notebooks. Return 409 `workspace_busy` if any notebook is answering or changing agent state. A command update does not delete cells, reload the page, or move notebook scroll position.
+- Settings saved through the UI require no server restart. Manual edits to `config.json` are read on the next `kyoshi serve` startup. Existing installations need one restart after upgrading Kyoshi's server code.
 
-**API:**
-- `send(cmd)`: auto-assigns `id: "k"+n`, resolves on the matching `response`, and rejects with `error` when `success:false`.
-- `prompt(message): Promise<{status, error?}>`: resolves on an ack carrying `data.agentInvoked:false`, or on `prompt_result` with the same id.
-- `abort()`: sends `{"type":"abort"}`.
-- `onEvent(fn)`.
-- `onHostToolCall(fn: call => Promise<{text, isError?}>)`: writes `{"type":"host_tool_result","id":call.id,"result":{"content":[{"type":"text","text":…}]},"isError":…}`. A `host_tool_cancel {targetId}` drops that pending call without writing a result.
-- `kill()`.
-- Ignore every other frame type, including `extension_ui_request`, `available_commands_update` and `notice`.
+**Agent list (`agents.json`, `src/server/agent-registry.ts`):**
+- `AgentRegistry` fetches `https://raw.githubusercontent.com/f81/kyoshi/main/agents.json` at most hourly (15 s timeout). When that fails, it logs the reason and uses the `agents.json` shipped in the package, retrying the fetch on the next call. Entries keep the registry format plus two Kyoshi keys: `npx.bin` (the executable the package installs, required for `npx`) and `system {executable, args}` (a CLI from its publisher's own installer). An entry without `distribution` is a manual entry. Parsing requires a non-empty `id`, well-formed args, env names `[A-Za-z_][A-Za-z0-9_]*`, and the launch field (`npx.bin`, binary `cmd`, `uvx.package`, `system.executable`), and drops an entry whose declared distributions all fail.
+- `GET /api/agents` lists `RegistryAgent {id, name, version, description, homepage, distribution: "npm"|"python"|"binary"|"system"|"manual", command, missing, unavailable}`. Kyoshi never installs or downloads agents. `command` is set only when the agent runs here: its CLI is on `PATH` (`npx.bin`, e.g. `grok agent stdio` for Grok Build and `mcode acp` for MiniMax Code; this platform's binary target `cmd` basename, falling back to the `-musl` key; a `system` executable), or `uvx <package> <args>` when `uvx` exists. Otherwise `missing` names the executable not on `PATH` and `unavailable` explains it (`omp is not installed; get it from https://omp.sh`), or `unavailable` explains a missing platform build or a manual entry. Listed `env` becomes an `env NAME=value` prefix; arguments are quoted so `splitAgentCommand` reads them back. The picker shows each row's command, searches it, and labels rows with `missing` `Not installed` and manual ones `No command yet`.
 
-**Lifecycle:**
-- If the process exits with a prompt pending, reject it with `omp exited (code N): <stderr tail>` and mark the instance dead. `TurnRunner` drops it, and the next prompt respawns.
-- Kill a process after 15 min with no running turn.
-- `serve`'s shutdown handler kills every instance.
+**Notebook controls:**
+- `GET /api/notebooks/:id/agent` returns model, thinking, fast mode, context usage, prefs/defaults, and advertised capabilities; it starts the configured agent when necessary.
+- `GET /api/notebooks/:id/agent/models` returns the agent's advertised model choices. Provider identifies the ACP agent; model ID remains opaque. No per-model thinking efforts are invented.
+- `PATCH /api/notebooks/:id/agent {model?:{provider,id}, thinking?, fast?}` applies supported settings in that order and persists notebook overrides. Unsupported/stale choices are rejected or dropped on reconnect. Controls unsupported by the connected agent are hidden.
+- `POST /api/notebooks/:id/agent/default` promotes the selected model and effort to workspace defaults. Serialized atomic config writes prevent this from overwriting concurrent command changes.
 
-**Extension anchor.** `omp/index.ts` is `export default function kyoshi(): void {}`, with a one-line comment saying it exists only so omp treats `omp/` as an extension root and loads `omp/agents/*.md`.
+**Fixtures:** `test/fixtures/fake-acp.ts` is a deterministic stdio ACP agent with real MCP bridge calls; `test/acp.test.ts` covers transport behavior. `capture.ts` records a real ACP turn as normalized events for the historical `rpc-turn.jsonl` replay fixture (override its command with `KYOSHI_AGENT_COMMAND`).
 
-**Fixture.** `test/fixtures/capture.ts` runs one real prompt through `OmpProcess` in a temp workspace with a `notes.md`, and writes every frame to `test/fixtures/rpc-turn.jsonl`. Commit the output; step 5's tests replay it.
 
 ### 5. Turn runner (`src/server/turns.ts`)
-`class TurnRunner` has one instance per notebook, kept in a `Map` in `http.ts`. It holds the in-memory `Notebook`, its `OmpProcess`, and the SSE subscribers.
+`class TurnRunner` has one instance per notebook, kept in a `Map` in `http.ts`. It holds the in-memory `Notebook`, its `AcpProcess`, and the SSE subscribers.
 
 **`startPrompt({text, parentId?, quote?})`:**
-- Return 409 `{error:"turn_running"}` if any turn is `running`.
-- Otherwise create `Turn {kind:"prompt", parentId, status:"running", activity:[]}` and a prompt cell, persist, broadcast, and send the model this message:
-  ```
-  The learner is asking about earlier notebook cell <cellId>. Quoted passage:
-  > <quote.text lines, each prefixed "> ", truncated to 2000 chars>
+- Return 409 `{error:"turn_running"}` while the runner is busy. Reject unknown referenced cells with 400.
+- Without `quote`, create `Turn {kind:"prompt", parentId, status:"running", activity:[]}` and a prompt cell, persist, broadcast, and send the model `text`. A `parentId` without a quote retains legacy thread behavior. If the title is still `Untitled notebook`, derive it from the first 60 chars of `text`, cut at a word boundary.
+- Presence of `quote` instead creates an edit turn: `Turn {kind:"prompt", edit:{cellId:quote.cellId, quote?:quote.text, request:text}, status:"running", activity:[]}`. An empty selection omits `edit.quote`. Do not create a prompt cell, assistant content cell, or thread, and do not retitle the notebook.
+- Resolve the target's full current editable source without truncation: `content.markdown`, `prompt.text`, `question.question.prompt`, or `tensor.caption` (empty when absent). Supply the agent that source and field, the selection, and request, with explicit instructions to integrate its answer using `revise_cell` and preserve unrelated text and learner changes. Do not expose question answers or grading fields as editable source.
+- Stage replacements separately from the live notebook. Neither streaming text, intermediate persistence, nor SSE may expose an uncommitted replacement. Ignore assistant text and reject creation/feedback host tools during edit turns.
+- On successful model completion with a changed source, persist the replacement and `edit.updated:true` together, then update the live target and broadcast its `cell` before the completed `turn`. Only the allowed source field changes; metadata, other cells, question options/keys/rubrics/responses/feedback, and diagram source remain intact.
+- Before committing a changed `question.question.prompt` for an `mcq`, run `verifyMcq` on the staged question — the revised prompt with the existing options, key, and explanation — under the turn's abort signal. A rejection fails the edit with `Could not commit revision; the original cell was kept: MCQ verification failed: <error>` and leaves the live notebook untouched. A verifier error, timeout, or unreadable result rejects the same way; there is no fail-open path. "Only the supplied field is editable" still holds, so a prompt revision can only clarify wording, never change the givens or answer to fit the key.
+- A completed turn with no effective change becomes an error. A rejected edit with no later successful change, model error, abort, or failed commit leaves the original source intact; surface errors through the edit turn. Stop discards staged replacements, including after several successful tool calls.
 
-  <text>
-  ```
-  The first block is included only when `quote` is present.
-- If the title is still `Untitled notebook`, set it to the first 60 chars of `text`, cut at a word boundary, and broadcast `meta`.
-
-**Event fold.** Every new cell inherits `turn.parentId`.
+**Event fold for ordinary turns.** Every new cell inherits `turn.parentId`. Edit turns retain tool activity but suppress assistant text and `message_end` content creation.
 - `message_update` + `assistantMessageEvent.type==="text_delta"`: append `delta` to the turn's current content cell, creating `{kind:"content",status:"streaming",markdown:""}` if there is none.
 - An assistant `message_end` with a non-empty current cell: append `"\n\n"`.
 - A successful `pose_question` host call:
   - Mark the current content cell `done` and clear the current pointer.
-  - Append the question cell.
-  - Later text opens a new content cell.
+  - Append the question cell. An identical question (same normalized fields) already posted in the running turn is not posted again; the call returns the existing cell id, so an agent retrying a timed-out call cannot duplicate it. The check runs before and after MCQ verification.
+  - If the agent has already streamed non-whitespace prose in this turn, close prose for the rest of the turn: ignore later text deltas and `message_end` recaps rather than creating a duplicate reply. Additional practice questions still work. If no prose preceded the question, retain the agent's subsequent explanation so question-first agents do not lose their only reply, and place it above the turn's first question so the question stays the turn's last cell (and its answer is never treated as an earlier question). Reset the prose boundary before starting the next turn.
 - `tool_execution_start`, for non-host tools only: push `{toolCallId, tool, label, status:"running"}`.
   - `label` is `read <args.path>`, `grep "<args.pattern>"`, `glob <args.pattern>`, `task <args.agent ?? "task">`, or else the tool name.
 - `tool_execution_end`: set `done`, or `error` when `isError`.
@@ -249,7 +210,7 @@ omp --mode rpc --no-title --no-extensions --no-skills --no-rules --no-lsp
   - Send streaming `cell` events at most every 50 ms.
   - Persist at most once per second during streaming, and always at turn end.
 
-**`abort()`:** if a turn is running, call `omp.abort()`. Return 204 either way.
+**`abort()`:** if a turn is running, cancel the connected agent's prompt. Return 204 either way.
 
 **`answer(cellId, payload)`:**
 - 404 if the cell is unknown or not a question.
@@ -257,39 +218,66 @@ omp --mode rpc --no-title --no-extensions --no-skills --no-rules --no-lsp
 - 400 if the payload type does not match the question.
 - Grade it (step 7), store it, persist, broadcast.
 
-**Batch rule:**
-- `set` = every question cell sharing this cell's `turnId`.
-- When every cell in `set` has a response and `turns[turnId].answersReported` is not true:
-  - Set it to true.
-  - Start an `answers` turn now if idle. Otherwise queue it and start it when the running turn resolves.
+**Per-answer rule:**
+- Every answered question gets its own `answers` turn; nothing waits for the rest of its set.
+- After each answer, queue (in notebook order) every answered question not yet reported. Reported = an `answers` turn with `after` = that question, or legacy `turns[question.turnId].answersReported` (old whole-set turns). The sweep also reports answers left waiting under the former whole-set rule.
+- Start the next queued answers turn now if idle; otherwise when the running turn resolves.
 
 **`answers` turn:**
-- `Turn {kind:"answers", parentId: <parentId of the question cells>}`, with no prompt cell. Its content cells render after the questions, in the same parent/thread.
+- `Turn {kind:"answers", parentId: <question's parentId>, after: <question id>}`, with no prompt cell. Its cells are inserted in place: directly after the question (then after its own latest cell), in the same parent/thread, even when later cells exist. Other turns append. Every `cell` SSE event carries `after` (preceding cell id, `null` = first) so clients insert new cells at the server's position; the web "Thinking…" row also renders below `after`, and auto-scroll only follows growth at the notebook's end.
 - Model message:
   ```
-  [kyoshi] The learner answered your question set.
-  1. Cell <id> (mcq): "<prompt, 200 chars>" — chose: "<chosen option texts joined ' | '>" — <correct|incorrect>; correct: "<correct option texts>"
-  2. Cell <id> (short): "<prompt>" — answered: `<input>` — <correct|incorrect>; key: <answers joined ', '>
-  3. Cell <id> (free): "<prompt>" — wrote:
+  [kyoshi] The learner answered a question.
+  Cell <id> (mcq): "<prompt, 200 chars>" — chose: "<chosen option texts joined ' | '>" — <correct|incorrect>; correct: "<correct option texts>"
+  | Cell <id> (short): "<prompt>" — answered: `<input>` — <correct|incorrect>; key: <answers joined ', '>
+  | Cell <id> (free): "<prompt>" — wrote:
      <text, indented 3 spaces>
      → Grade this with grade_response before writing feedback.
-  Give brief, targeted feedback on the mistakes (and confirm what was right in one line), then continue the lesson or offer next steps.
+  Your reply is inserted directly below this question. Say what was right or wrong and why. A correct mcq pick alone is weak evidence (it may be a guess); it is not proof the step landed. Do not end with a menu of options.
+  then exactly one of:
+  - <N> other question(s) of this set … still unanswered. Give feedback on this answer only — re-explain the idea if it was missed — and do not continue the lesson or pose new questions yet.
+  - This question is earlier in the notebook, above <N> later cell(s) the learner has already seen. Keep the reply about this answer — … Do not continue the lesson past what follows or repeat it.   (N counts later same-parent cells outside the set's own turn and its answers turns)
+  - Then continue per your teaching mode — next step if it landed, re-explain differently or break it into smaller steps if it did not.
   ```
 
 ### 6. Host tools (`src/server/tools.ts`)
 `TOOL_DEFS`:
 1. **`pose_question`** (label `Pose question`)
-   - Description: `Add a practice question cell to the notebook. The learner answers it in the UI; answers arrive in a later [kyoshi] message. Pose 1-5 questions per set, then end your turn.`
+   - Description: `Add a question cell to the notebook. The learner answers it in the UI; answers arrive in a later [kyoshi] message. While teaching, pose exactly one check after the step's explanation; a practice set may hold up to 5. Then end your turn.`
    - Parameters (JSON Schema): `{type:"mcq"|"short"|"free" (required), prompt:string (required, markdown+LaTeX), options?:[{text:string, correct:boolean}], answers?:string[], tolerance?:{abs:number}|{rel:number}, log?:"e"|"2"|"10", explanation?:string, rubric?:string, modelAnswer?:string}`.
    - Handler: run `validateQuestion`.
      - If there are problems, return `isError:true` with `Invalid question: <problems joined "; ">`.
-     - Otherwise call `TurnRunner.addQuestion(question)` and return `Question posed as cell <id>.`
+     - Otherwise `await TurnRunner.addQuestion(question)`. For `mcq`, `addQuestion` first runs `verifyMcq`; a rejected or failed verification throws before any question cell exists. The tool returns `isError:true` with `Question not published: MCQ verification failed: <error>. Correct the entire question and try again, or use a short/free question.` Nothing is persisted or broadcast.
+     - On success return `Question posed as cell <id>; the learner sees it now. Unless you are posing more questions of a practice set, stop: end your turn without writing anything else — no confirmation that you posted it, no note on what comes next.` When no prose preceded the question, the result instead says later text is placed above the question: write the teaching or feedback it follows from (no confirmation), then end the turn once any remaining practice-set questions are posed.
 2. **`grade_response`** (label `Grade response`)
    - Parameters: `{cellId:string, verdict:"correct"|"partial"|"incorrect", feedback:string}`, all required.
    - Errors, each returned with `isError`: `No free-response question with id <cellId>` and `Question <cellId> has no answer yet`.
    - Otherwise set `response.feedback = {verdict, markdown: feedback}`, persist, broadcast, and return `Recorded.`
 
+3. **`show_tensor_diagram`** (label `Show tensor diagram`)
+   - Parameters: `{title:string, source:string, caption?:string}`; title and source required.
+   - Description: when to use it plus `TENSOR_DIAGRAM_SYNTAX` (`src/shared/tensor-diagram.ts`), the full language reference, so the agent needs no other docs.
+   - Handler: `parseTensorDiagram(source)`; any errors return `isError` with `Invalid tensor diagram source:` and one `line N: <problem>  →  <line, cut at 80 chars>` per error, so the agent can fix and retry. Parser limits (`TENSOR_DIAGRAM_LIMITS`): 120 lines / 6000 chars, 60 ops, 6 axes per tensor, names ≤ 16 chars, box labels ≤ 24, axis labels ≤ 12. A parsed program is then laid out with `layoutTensorDiagram`; a drawing over 2400×1400 px is rejected with `Tensor diagram too large to read: …` and a hint to split it. Otherwise `TurnRunner.addTensorDiagram` (shares `appendToolCell` with `addQuestion`: closes the streaming content cell, appends, saves, broadcasts) and returns `Tensor diagram shown as cell <id>.`
+
+
+4. **`revise_cell`** (label `Revise cell`)
+   - Parameters: `{oldText:string, newText:string}`, both required; no caller-selected target or field. It is available only during a running Ask revision and always targets that turn's `edit.cellId` and allowed field.
+   - Require one unique exact match of `oldText` in the current staged source, including overlapping matches when checking ambiguity. Reject missing/ambiguous matches and identical old/new text with `isError:true`. Empty `oldText` is allowed only for an empty source, such as a tensor with no caption.
+   - Replace that passage in the staged source. Multiple calls compose against earlier staged changes, without mutating, saving, or broadcasting the live target. Successful tool output asks the agent to end its turn without a separate reply; final completion performs the commit described above.
+   - During a revision, reject `pose_question`, `show_tensor_diagram`, and `grade_response` before they can mutate the notebook.
+
 `TurnRunner` is the `onHostToolCall` handler and dispatches on `toolName`. An unknown name returns `isError` with `Unknown host tool <name>`.
+
+### 6.1 Independent MCQ verification (`src/server/mcq-verifier.ts`)
+Structural validation (`validateQuestion`) cannot catch a key or explanation that disagrees with the prompt — for example a revised prompt with a stale number, or a distractor that is also defensible. An independent reader that solves the question without the key is the cheapest check for that class of error before the learner sees it.
+
+`verifyMcq(question: Extract<Question, { type: "mcq" }>, options: VerifyMcqOptions): Promise<McqVerification>` is the only runtime export. `VerifyMcqOptions` is `{root, command, signal, timeoutMs?, createAgent?}` with `timeoutMs` a test/advanced override of the 120 s total budget and `createAgent` a test/DI seam that replaces the fresh ACP process; the file also exports the `McqVerification`, `VerifyMcqOptions`, `McqVerifierAgent`, and `McqVerifierAgentOptions` types.
+
+- **Gate placement.** `TurnRunner.addQuestion` awaits `verifyMcq` before appending an `mcq` cell, so no `mcq` is published without verification. The Ask revision commit awaits the same check on the staged question — revised prompt with the existing options, key, and explanation — before persisting. `short` and `free` never reach the verifier.
+- **Fresh agent, no teaching context.** Each check creates a new `AcpProcess` with the workspace's configured `agentCommand`, a fresh temporary session directory (no history), `hostTools: []` (no Kyoshi/MCP notebook tools), and an empty first-prompt prefix (no teacher prompt). It runs with the user's native agent permissions and is told to use no tools or internet; this is an independent reviewer, not a sandbox. The process is killed and closed, and the temp directory removed, on every exit path.
+- **Two phases, no authored key first.** The blind solve gets only the prompt and indexed option texts — no `correct` flags or explanation — and must return `{correctIndexes, solution, ambiguous}`; an empty or out-of-range index set, a repeated index, a missing solution, `ambiguous:true`, or a set different from the authored key set is a rejection. The review then gets the prompt, options, key, and explanation and must return `{valid, reason}`; it rejects a wrong or unjustified key, an explanation that disagrees with the key or implies another answer, options that give the answer away, or multiple defensible answers to a single-answer question. Explicit select-all questions may have multiple correct options; the solver's complete set must match the key.
+- **Fail closed.** Empty/malformed output, a missing or invalid field, spawn/agent failure, timeout, abort, ambiguity, solver/key disagreement, or a review rejection all return `ok:false` with a raw reason; `verifyMcq` itself never throws. The caller throws `Error("MCQ verification failed: <reason>")`; `pose_question` surfaces `Question not published: MCQ verification failed: <reason>. Correct the entire question and try again, or use a short/free question.`; the revision path surfaces `Could not commit revision; the original cell was kept: MCQ verification failed: <reason>`. No cell is persisted or broadcast, and no path falls back to publishing unverified.
+- **Best effort.** The check catches inconsistencies an independent reader can see; it cannot prove the mathematics or the pedagogy. The prompts say so and require solve-first authoring; this is a second line, not a guarantee.
 
 ### 7. Grading (`src/shared/grading/`)
 **`mq.js`:**
@@ -307,7 +295,7 @@ omp --mode rpc --no-title --no-extensions --no-skills --no-rules --no-lsp
 - `gradeShort(cellId, q, input)` = `MQ.grade({id: cellId, answers: q.answers, tolerance: q.tolerance, log: q.log}, input).ok`.
 - `validateQuestion(args): {question?: Question; problems: string[]}`:
   - Every type needs a non-empty `prompt`.
-  - mcq: needs ≥2 options with non-empty text, ≥1 correct (`no option is marked correct`), and an `explanation`.
+  - mcq: needs ≥2 options with non-empty text, ≥1 correct (`no option is marked correct`), and an `explanation`. Rejected when the shortest correct option is ≥1.25× and ≥12 characters longer than the longest wrong option (`the correct option is clearly the longest …`), so length is not a giveaway.
   - short: needs ≥1 answer, and each answer must satisfy `MQ.checkKey(a, log) === null`; otherwise report `answer "<a>": <err>`. Also needs an `explanation`.
   - free: needs `rubric` and `modelAnswer`.
 - The server grades authoritatively. The client imports `MQ` only for the live preview.
@@ -318,7 +306,7 @@ omp --mode rpc --no-title --no-extensions --no-skills --no-rules --no-lsp
   - A malformed file is skipped with a stderr warning naming it, and is never deleted.
 - `createNotebook()` sets the title to `Untitled notebook`.
 - `saveNotebook(nb)` writes `<id>.json.tmp` and then renames it over `<id>.json` (2-space JSON). It also rewrites `<id>.md`.
-- `deleteNotebook(id)` kills omp, then removes `<id>.json`, `<id>.md` and `sessions/<id>/`.
+- `deleteNotebook(id)` kills the notebook's agent, then removes `<id>.json`, `<id>.md` and `sessions/<id>/`.
 
 **`renderNotebookMarkdown(nb)`** produces Obsidian-readable markdown that mcpq can parse:
 - Frontmatter `title:`.
@@ -350,11 +338,14 @@ omp --mode rpc --no-title --no-extensions --no-skills --no-rules --no-lsp
 | Route | Behaviour |
 |---|---|
 | `GET /api/workspace` | `{root, name: basename(root), notebooks: NotebookMeta[]}` |
+| `GET /api/workspace/settings` | `{agentCommand}` for this workspace; `null` until an agent is chosen |
+| `PATCH /api/workspace/settings` | `{agentCommand}` or `{agentId}` (`agents.json` id whose CLI is already installed) → persisted settings; 400 invalid command/id type, unknown id, or agent not runnable here; 502 list failure; 409 `workspace_busy` |
+| `GET /api/agents` | `{agents: RegistryAgent[]}` from the agent list; 502 with the reason when neither the hosted nor the bundled list loads |
 | `POST /api/notebooks` | 201 `Notebook` |
 | `GET /api/notebooks/:id` | `Notebook` or 404 |
 | `PATCH /api/notebooks/:id` | `{title}` 1-120 chars, else 400 → meta |
 | `DELETE /api/notebooks/:id` | 204; 409 while a turn is running |
-| `POST /api/notebooks/:id/prompt` | `{text (1-20000 chars), parentId?, quote?:{cellId,text}}` → 202 `{turnId}`; 400 if a referenced cell is unknown; 409 `turn_running`; 502 `omp_start_failed: <msg>` |
+| `POST /api/notebooks/:id/prompt` | `{text (1-20000 chars), parentId?, quote?:{cellId,text}}` → 202 `{turnId}`; 400 if a referenced cell is unknown; 409 `turn_running` or `agent_not_configured`; 502 `agent_start_failed: <msg>` |
 | `POST /api/notebooks/:id/abort` | 204 |
 | `POST /api/notebooks/:id/cells/:cellId/response` | `{type:"mcq",selected:number[]}` \| `{type:"short",input}` \| `{type:"free",text}` → updated cell |
 | `GET /api/notebooks/:id/events` | SSE: `snapshot` first, then `ServerEvent`s as `data: <json>\n\n`; `: ping` every 15 s |
@@ -362,62 +353,21 @@ omp --mode rpc --no-title --no-extensions --no-skills --no-rules --no-lsp
 | `GET /api/sources/raw?path=` | `Bun.file` bytes with its content type. The path must stay under `root` after `realpath`, have no segment starting with `.`, and be a file; else 404 |
 | `GET /*` | Static files from `<pkg>/dist/web`. Any other non-`/api` path → `index.html`. If `dist/web` is missing → 500 `Web build missing: run bun run build:web` |
 
-### 10. Prompts (`omp/prompts/teacher.md`, `omp/agents/*.md`)
-`teacher.md` is these sections, in order, joined with `\n\n---\n\n`:
+### 10. Prompts (`prompts/teacher.md`, `teacher-adhd.md`)
+`teacher.md` (standard mode), in order:
 
-1. A new preamble, verbatim:
-   ```md
-   You are Kyoshi, a teacher working inside the learner's course folder. Your current working directory IS the course material: lecture notes, slides, PDFs, problem sets. Ground every lesson in those files first; use general knowledge to fill gaps and say when you do.
+1. Preamble: Kyoshi works inside the course folder; its job is to read the material and teach it back, not to point at it.
+2. **Mode routing table** by request: *Teach* → tutoring loop; *Answer* → full answer without a mandatory check; *Practice* → up to 5 questions; *Notes* → reference document. An explicit `[kyoshi]` Ask revision overrides these modes: call `revise_cell` to integrate the clarification into the existing passage, preserve unrelated text, and write no separate reply or quiz.
+3. **Sources: retrieve, then rewrite.** Use the connected agent's available file-search/read tools; delegate retrieval only when that agent provides subagents. Rewrite in teaching order with course notation; never replace an explanation with a reading list. Inline `/source/<path>#L…` / `#page=` links provide provenance. Never read `.kyoshi/`.
+4. The method, condensed from learnharness `system-prompt.md` and `teacher/05-method.md`: understanding over recall, unconditional truths first, "how could I have discovered this?".
+5. **Teach mode — the tutoring loop** (from learnharness `teacher/{10-planning,20-teaching,30-question-principles}.md`, without predictions): read everything first; plan a chain of single-idea steps; for multi-step requests open with a short `## Plan: <subject>` list (no approval wait); every reply teaches one complete step (motivation, idea, worked example, pitfall) and then poses exactly one applied, diagnostic `pose_question` check and ends the turn. Branch on the answer: right → next step; right but shaky → fix, new check on the same step; wrong → name the wrong model, re-explain differently, new check; wrong again / don't know → split into sub-steps or back up to a missing prerequisite. No next-step menus; "skip"/"next"/"no quiz" honored; close with `## Summary`.
+6. Answer / Practice / Notes mode rules; voice (`shared/10-voice.md`); accuracy (`shared/15-accuracy.md`); answers as the learner model (`shared/16-mental-model.md`, adapted to mcq/short/free); formatting (LaTeX incl. the JSON-string `\\` rule, callouts — not foldable —, mermaid, `show_tensor_diagram`).
+7. Question fields per type and the short-answer key grammar in tool-argument form (`answers`, `tolerance`, `log`).
+8. **Question authoring and verification.** Work the problem before writing options, using tools for arithmetic, and make every field follow from that one solution (givens, options, correct flags, keys, explanation, rubric, model answer); prefer `short` for a computed value. Every `mcq` is published only after a fresh configured agent — no teacher prompt, notebook history, or Kyoshi tools — solves it blind and then reviews the options, key, and explanation. Publication is fail-closed: any disagreement, ambiguity, verifier error, timeout, or unreadable result rejects it and nothing is added. The same re-verification gates an `mcq` prompt revision against the unchanged options/key/explanation. A rejection is an authoring error: correct the whole question or switch to `short`/`free`; never retrofit the givens to defend a key or treat the rejected question as a learner misconception. The prompt states explicitly that this check is not a guarantee.
 
-   ## The notebook
-   Everything you write becomes notebook cells the learner keeps and revisits. Write documents, not chat: start every substantive reply with a `## ` heading naming the idea (headings build the learner's outline), use `###` for sub-steps, keep each reply focused on one idea. Never narrate tool use ("let me search…").
+`teacher-adhd.md` (ADHD mode) keeps the same tools and contract with smaller cells and lighter presentation, and includes the same teach loop ("one step, one check, then adapt") sized to its cell limits; outside teach mode it teaches directly without mandatory checks. Both prompts explicitly teach the in-place Ask protocol, exact replacement rules, editable-field limits, preservation of learner work, staged commit/abort behavior, prohibition on new cells or grading during revisions, and the solve-first, fail-closed MCQ publication/revision contract above. Both require formal, textbook-style headings (short noun phrases naming the concept; no conversational "you/we", questions, or clause-style titles) in every mode.
 
-   ## Sources
-   - Before teaching a topic, find it in the workspace (`grep`/`glob`, then `read` the relevant range). For broad or multi-file questions, dispatch the `librarian` agent via `task`.
-   - Cite claims taken from files as markdown links: `[label](/source/<relative path>#L<start>-L<end>)`, or for PDFs `[label](/source/<path>#page=<n>)`. Paths are relative to the workspace root.
-   - Never read or cite anything under `.kyoshi/`.
-
-   ## Questions
-   - Use `pose_question` for practice: `mcq` for discriminating misconceptions, `short` for a computed value or expression (answer keys use the grammar below), `free` for explanations/proofs (give a rubric and model answer; you grade it later with `grade_response`).
-   - After posing a set (1–5 questions), end your turn. Answers arrive as a `[kyoshi]` message; grade every free response with `grade_response` before giving feedback.
-   - For a full practice set on a topic, you may dispatch the `examiner` agent and pose the questions it returns.
-
-   ## Follow-ups on earlier cells
-   When a message quotes an earlier cell, answer about exactly that passage; it will be shown as a thread under that cell. Be concise and do not repeat the whole lesson.
-   ```
-2. learnharness `src/agent/system-prompt.md`, with "learning harness" changed to "Kyoshi".
-3. learnharness `src/agent/prompts/teacher/{05-method,20-teaching,28-predictions,30-question-principles}.md` and `shared/{10-voice,15-accuracy,16-mental-model,40-formatting}.md`, edited:
-   - Replace the tool names `quiz`, `probe`, `explain`, `recall`, `ask_user_question`, `request_file_access` and `probe_done` with `pose_question`.
-   - Delete sentences about plan blocks, the dock, the "Check your understanding" collapse, confidence rails, and jobs.
-   - Keep the LaTeX rules in `40-formatting.md` verbatim, including the JSON-string `\\` rule.
-4. From mcpq `SKILL` (`mcpq.py:426-780`): the "Writing lessons" and "Writing good questions" sections. From `SPEC`: the callout list (`definition`, `theorem`, `lemma`, `proof`, `example`, `intuition`, `mistake`, `summary`).
-5. From mcpq `SPEC`: the short-answer key grammar subsection, under the heading `## Short-answer key grammar`.
-
-Leave out these learnharness files, because each depends on learnharness-only tools or UI:
-- `teacher/10-planning.md`, `40-jobs.md`, `50-demos.md`
-- `shared/20-question-tools.md`, `25-confidence.md`, `30-learner-files.md`
-- `prober/`, `practice/`
-
-`omp/agents/librarian.md`:
-```md
----
-name: librarian
-description: Finds and excerpts the passages in the learner's course folder relevant to a topic, with exact file/line or page citations.
-tools: read, grep, glob
-thinking-level: low
----
-You search the current working directory (course materials) for everything relevant to the requested topic. Use glob to map files, grep for terms and synonyms, read the relevant ranges (PDFs: read by page). Never read `.kyoshi/`.
-Return: for each relevant source, `path` + line range or page, a verbatim excerpt (≤25 lines), and one line on what it covers. Then list the notation/definitions the sources use, and any gaps (topic not covered). No teaching, no prose beyond that.
-```
-
-`omp/agents/examiner.md`:
-- Frontmatter:
-  - `name: examiner`
-  - `description: Writes grounded practice question sets (mcq/short/free) from the course folder.`
-  - `tools: read, grep, glob`
-  - `thinking-level: medium`
-  - `output:` the YAML form of `{type:"object", properties:{questions:{type:"array", items:<pose_question parameters schema>}}, required:["questions"]}`
-- Body: write the requested number of questions on the topic, grounded in workspace files. Follow the mcpq "Writing good questions" rules (paste them in): plausible distractors, one idea per question, explanations that teach. Mix types as requested and put LaTeX in `$…$`. Paste in the short-answer key grammar subsection so that `short` keys are valid.
+Neither teaching mode requires agent-private subagents or a `task` tool. Notebook tool definitions remain centralized in `src/server/tools.ts` and are exposed through MCP for every ACP agent.
 
 ### 11. Web app (`web/`)
 **Vite config:** `root:"web"`, `build.outDir:"../dist/web"`, `emptyOutDir:true`, plugins `react()` and `tailwindcss()`, and a dev proxy from `/api` to `http://127.0.0.1:4777`.
@@ -442,7 +392,7 @@ Return: for each relevant source, `path` + line range or page, a verbatim excerp
   - `pre`: 0.75rem radius, a `--card-border` border, a `--card-bg` background, 1rem padding.
   - `blockquote`: a 1px `--timeline-line` left border, 1rem left padding, color `--mut2`. `hr`: 1px `--divider`.
   - Lists: `disc`/`decimal` markers in `#71717a`. Also set `.katex-display{overflow-x:auto;overflow-y:hidden}`.
-  - Callouts (`> [!type]`): card style, with a 12px uppercase label at `0.1em` tracking in `--section-label`.
+  - Callouts (`> [!type] Optional title`): card style, with a 12px uppercase kind label at `0.1em` tracking in `--section-label`. Optional first-line titles render below the label in semibold; titles and bodies retain inline Markdown and math. Untitled callouts and ordinary blockquotes keep their existing behavior. Notebook callouts are not foldable.
 - Accents use only the portfolio hues:
   - correct: `#34d399`, with a dot ring `0 0 0 4px rgba(52,211,153,.15)`;
   - incorrect or partial: `#d97706` in light mode, `#fbbf24` in dark;
@@ -451,6 +401,8 @@ Return: for each relevant source, `path` + line range or page, a verbatim excerp
 
 **Markdown** (`web/src/md/`):
 - Port `streamdownPlugins` and `MessageResponse` from `learnharness/components/ai-elements/message.tsx:330-400` as `Markdown({children})`. Drop the message action buttons.
+- All rich notebook text uses the same `<Markdown>` pipeline: lesson content, question prompts/options, explanations, feedback, written-answer previews/submissions, model answers, and diagram captions. Source-note previews extend that renderer for Obsidian syntax rather than duplicating Markdown/math support.
+- Normalize agent-written `/source/` citation destinations containing bare spaces before Markdown parsing, including balanced parentheses in filenames. Preserve labels (including math/code), encoded paths, quoted titles, and `#L…` / `#page=` fragments. Code/math examples, escaped links, ordinary URLs, and unfinished streaming destinations remain untouched. This is rendering-only: stored/copied/exported source and editable inputs keep their original text.
 - Port `math-delims.ts` and `content-reader.ts` into `src/shared/math/` unchanged, except for import paths.
 - From `components/md-blocks.tsx`, port only:
   - the code-block override with its copy button;
@@ -466,28 +418,32 @@ Return: for each relevant source, `path` + line range or page, a verbatim excerp
 - **Top bar:** fixed, 4rem tall, with the portfolio `.nav` + `.nav-fade` gradient mask.
   - Left: the workspace name as an uppercase section label.
   - Right: a theme toggle (lucide `Moon`/`Sun`, 17px, rotates `-12deg` on hover) that writes `localStorage.theme`.
-- **Navigation pane:** starts at 16.5rem, with a resizable right divider (200–360px). Becomes a toggle drawer below 1024px.
+- **Navigation pane:** starts at 16.5rem, with a resizable right divider (200–360px). Becomes a toggle drawer below 1024px. The header's sidebar button (lucide `PanelLeft`) and ⌘/Super+B fold the docked pane to zero width (animated, `inert` while folded, persisted as `localStorage["kyoshi.navigation-collapsed"]`) or, below 1024px, open/close the drawer.
   - A `NOTEBOOKS` label, then the list by `updatedAt` with a `+ New` text button. Double-click a name to rename it inline (calls PATCH).
   - An `OUTLINE` label, then the `extractOutline` items, indented by level, with prompt items muted and a thread-count badge on items that have threads.
   - The active item, tracked by an IntersectionObserver on the anchors, gets `var(--strong)` and a 1px underline bar.
   - Clicking an item runs `getElementById(anchor).scrollIntoView({behavior:"smooth", block:"start"})` and flashes the cell's background with `--hover-fill` for 800 ms.
+- **Notebook search** (`SearchPalette.tsx`, ranking in `web/src/search.ts`): ⌘/Super+K toggles a centred palette; the header's **Search ⌘K** button (lucide `Search` + `kbd` hint, icon-only below 640px) opens it too. An empty query lists the outline headings. Typing fuzzy-matches (fzf-style subsequence scoring, case-insensitive, any separator interchangeable) against outline headings and against every run of consecutive words in the rendered cells (top-level and thread, read from the DOM when the palette opens; math is matched as rendered).
+  - Order: headings containing every typed word verbatim first, then all heading and word matches by score, then shorter text, then document order. A word-match row shows the matched word, its context snippet, and the `[n]` of its top-level cell. The list caps at 50.
+  - ↑↓ / Ctrl+N/P move, Enter jumps, Esc or backdrop click closes. Headings jump like outline clicks. Words scroll to the centre and are painted with the CSS Highlight API (`::highlight(kyoshi-search)`) until the next click or key press. Cells re-rendered since opening fall back to the cell anchor.
+  - A query starting with `@` mentions one course file instead: the rest of the query ranks `/api/sources` paths like the composer's `@` picker (`matchingFiles`, capped at 50), and Enter or click closes the palette and opens that file in the preview pane. The placeholder (`Jump to a heading or word… or type @ to open a file`) and the empty-query status line advertise it.
 - **Workspace panes** (`WorkspacePanes.tsx`): a viewport-bounded grid for navigation, notebook, and optional file preview. Splitters redistribute actual layout space, so notebook text, header, and composer reflow rather than being covered. The notebook and preview scroll independently; notebook outline tracking and auto-scroll use the notebook scroll container.
   - The notebook retains at least 360px in side-by-side mode. Preview starts at 480px, clamps to the available space, and returns that space to the notebook when closed. Pane sizes persist locally. Dividers support pointer/touch dragging, arrow keys in 32px steps, Home/End for bounds, and double-click to reset.
   - Below 800px, notebook and preview stack vertically with a horizontal divider; vertical sizing is stored separately. Navigation stays accessible through the sidebar toggle.
-- **File preview pane:** opened by `openSource`, with a path chip, file-browser tab, and close button. It participates in the workspace grid rather than floating over the notebook.
+- **File preview pane:** opened by `openSource` or the left rail's **Workspace files** button, with a single header bar holding the Workspace files / Open file tabs, the open file's path chip, and the close button. It participates in the workspace grid rather than floating over the notebook.
   - `.md` / `.markdown` and `.html` / `.htm` always open in **Preview**, even for `#L<a>-L<b>` citations. **Source** is an explicit choice; selecting it scrolls to and highlights cited lines. Line citations are not interpreted as rendered heading targets.
   - Obsidian reading syntax: `[[Note|label]]`, heading/block links, relative Markdown links/images, `![[Note]]`, heading/block embeds, image dimensions, YAML properties, `==highlights==`, `%%comments%%`, tags, footnotes, and callouts with custom titles and `+` / `-` folding. Existing math, Mermaid, code highlighting, GFM tables and task lists remain available. Code/math syntax is not rewritten as note syntax.
   - The workspace acts as the vault. Note resolution tries the current directory, vault paths, then an unambiguous basename. Missing/ambiguous notes and failed loads show errors rather than guessing. Note embeds stop at cycles or eight ancestry levels; only Markdown and images embed inline. Obsidian plugins/app runtime, backlinks/graph UI, and YAML alias-based note discovery are not provided.
   - `.html` / `.htm` render as static documents in an opaque, script-disabled sandbox, also with Source access. Relative local CSS/images/fonts load through `/api/sources/assets/<path>`. Scripts, submissions, popups, nested documents, non-fragment navigation, and remote/root-relative resources are disabled. Raw HTML is served as a plain-text attachment; resource routes retain workspace containment and hidden-file protections.
-  - `.pdf` files use `<iframe src="/api/sources/raw?path=…#page=n">`; images use `<img>`. Other text stays line-numbered.
-  - A **Course files** tab lists `/api/sources`; clicking a file opens it.
+  - `.pdf` files use `<iframe src="/api/sources/raw?path=…#page=n">`; images use `<img>`. Other text stays line-numbered. Raw PDFs are served as `application/pdf` with `default-src 'none'; frame-ancestors 'self'` but no CSP `sandbox`, because WebKit (Safari, Tern) renders sandboxed PDFs as a blank frame.
+  - The **Workspace files** tab is a Finder-style list view (`FileFinder.tsx`, tree built client-side from `/api/sources` by `web/src/file-tree.ts`). Columns: Name, Modified (folders show their newest file), Size (folders show their item count); the Modified column hides below 26rem. Folders sort before files; clicking a column header sorts by it and clicking again reverses. Clicking a folder expands it in place; double-click (or ⌘/Ctrl+↓) makes it the list root, and the breadcrumb bar and ↑ button (⌘/Ctrl+↑) return to enclosing folders. Clicking a file opens it. Keyboard: ↑/↓/Home/End move, →/← expand, collapse or step to the parent, Enter/Space toggles a folder or opens a file. Search spans the whole workspace with the `@`-mention ranking, shows each match's folder, and Esc clears it before closing the pane. Folder position, expansions, sort and query persist across tab switches; opening a file expands to and highlights it.
 
 **Cells** — one module per kind, split into a browser-safe model and a view:
 - `src/shared/cells/<kind>.ts`: the cell's data type plus a `CellModel` (`sourceText` for Ask/Copy, `toMarkdown` for the `.md` export, `outline` for the left rail, `numbered` for `## Q<n>`). `src/shared/cells/index.ts` holds the exhaustive `cellModels` registry; `Cell` in `src/shared/types.ts` is the union of the kind types.
 - `web/src/cells/<kind>/`: the view component and its CSS (imported by the view), registered in the exhaustive `cellViews` map in `web/src/cells/registry.ts`. Kind-agnostic chrome (frame, toolbar, threads, activity line) lives in `web/src/cells/` with `cells.css`.
 - Adding a kind: type + model, add to the `Cell` union, register in both maps (tsc flags a missing entry), then create the cell where it originates (host tool / `TurnRunner`).
 - **Shared frame:** each top-level cell is `<section id="cell-<id>">`, separated by 1px `--divider` rules.
-  - The left gutter has a mono chip `[n]` (the 1-based top-level index, `tabular-nums`, `--sub`).
+  - A mono chip `[n]` (the 1-based top-level index, `tabular-nums`, `--dot`) floats to the top-right inside the cell: in the section-label row (inside the card for question/diagram cells) or the first prose line of content cells. It never hangs outside the column, so it can't overflow into the navigation pane, and it fades while the hover toolbar occupies that corner.
   - A hover toolbar has ghost buttons `Ask` and `Copy markdown` in the portfolio `.project-link-btn` style at 12px.
 - **`PromptView`:** an uppercase `YOU` label, then the text in `--mut2` at 15px weight 500. If the cell has a `quote`, render it first as a blockquote.
 - **`ContentView`:** `<Markdown>` inside `.prose-k`.
@@ -508,17 +464,27 @@ Return: for each relevant source, `path` + line range or page, a verbatim excerp
   - **free:**
     - An auto-growing mono `textarea` (`Mod+Enter` submits), with a live `<Markdown>` preview below it, debounced 150 ms, so LaTeX in `$…$` renders while typing.
     - Once answered, show the rendered answer, then `Awaiting feedback…` until `feedback` arrives, then the verdict badge and the feedback markdown, plus a `Show model answer` disclosure.
-- **Thread:** below its root, a container indented 1.5rem with a 1px `--timeline-line` left border. Thread cells use the same components without gutter numbers. The footer has a `Reply in thread` button.
+- **`TensorView`** (`kind:"tensor"`, `{title, source, caption?}`): a "Graphical einops" (arXiv:2605.31485) tube diagram.
+  - Language (`src/shared/tensor-diagram.ts`, shared with the tool validator): `axis` declarations (colour/label/desc) and one SSA statement per line: `input`, `map`/`softmax` (pointwise, optional `over` axis), `box` (tube-to-tube, e.g. a linear layer), `einsum … -> axes` (× then Σ over dropped axes), `mul`/`add` (broadcasting), `reduce`, `repeat`, `rearrange`, `cat`/`split` (pants/copants), `perm` (spectacles).
+  - Layout (`src/shared/tensor-layout.ts`, browser-safe so the tool can size-check): columns by longest path, dummy segments for long edges, barycentric sweeps + isotonic regression for rows; a column gap widens with the steepest ribbon crossing it (capped) so fan-outs stay legible. Each axis is a nested band (outermost widest) with a coloured upper rim; ops morph the stack when axes appear or vanish. Unconsumed values are outputs on the right edge.
+  - Sizing: the SVG fills the column, never above 100% and never below 70% (`TENSOR_DIAGRAM_MIN_SCALE`); wider diagrams scroll horizontally inside the card, with a fade on whichever side is clipped. Height follows the aspect ratio; the page never scrolls sideways.
+  - Below the SVG: an axis legend and the Markdown caption. Unparseable source (hand-edited notebooks) shows the errors and the source. Export: title + a ```` ```tensor ```` fence + caption; outline entry kind `figure`.
+- **Thread:** below its root, a container indented 1.5rem with a 1px `--timeline-line` left border. Thread cells use the same components without cell numbers. The footer has a `Reply in thread` button.
 
 **Ask flow:**
-- `Ask` on a cell sets the composer anchor to `{parentId: root of that cell, quote: {cellId, text: first 1500 chars of the cell's markdown/prompt/question prompt}}`.
-- Selecting text inside a cell shows a floating `Ask about this` button that sets the anchor with `quote.text` equal to the selection.
-- The composer shows a dismissible chip: `Asking about [n] "<first 40 chars>"`.
-- Sending posts `/prompt` with `parentId` and `quote`, then scrolls to the thread.
+- `Ask` on a cell anchors the composer to that exact cell using `quote:{cellId,text:""}`; the request identifies the relevant passage and the server supplies the full editable source. A whole-cell Ask is not permission to rewrite unrelated material.
+- Selecting text inside a cell shows a floating `Ask about this` button that uses that exact cell id and selection as `quote.text`, including inside a legacy thread.
+- The composer shows a dismissible anchor chip. Sending posts `/prompt` with `quote`, clears the submitted anchor, and keeps the view at the existing cell rather than scrolling to a new thread or the notebook bottom.
+- The target shows submission/running, revised, stopped, or error feedback for its edit turn. Its original content remains rendered until a successful commit; failures keep the original visible. Edit turns must not create pending assistant/thread rows.
 - Without an anchor, cells append at the end. The view auto-scrolls only if it was already within 200px of the bottom.
 
 **Composer:**
-- Textarea: Enter sends, Shift+Enter inserts a newline.
+- Message field (plain-text contenteditable): Enter sends, Shift+Enter inserts a newline. Paste, drop and copy are plain text; copy/cut of a chip copies its `@"path"` reference. Undo/redo are handled by the field.
+- Type a standalone `@` to search the workspace's existing `/api/sources` list by filename or path (case-insensitive, including abbreviated paths). Show filenames with their directories so duplicates are distinguishable; report loading, empty, failed, and truncated lists. The picker renders below the empty-state composer and above the docked composer, with a bounded, independently scrolling result list.
+- Up/Down navigate; Enter or Tab inserts the selected file without submitting; Escape closes only the picker. Mouse selection retains input focus. Shift+Enter still inserts a newline; email addresses and completed references do not open the picker. The active row inverts (background `--strong`, text `--background`, filename at weight 600) so keyboard selection is unmistakable; forced-colors mode maps it to `Highlight`/`HighlightText`.
+- Insert a JSON-quoted workspace-relative reference, e.g. `@"notes/Week 1.pdf"`, at the caret, preserving surrounding prose. The draft text keeps that reference verbatim, but the field shows it as an atomic filename chip (file icon + basename, full path in the tooltip; Backspace removes it whole; clicking previews the file). Typing or pasting a complete reference also becomes a chip. References are retained on failed sends and sent unchanged through the existing prompt/revision path; the agent reads the referenced local files with its own tools (no file upload or inline content duplication).
+- Completed references render as the same filename chip (`.mention-chip`): a keyboard-accessible link opening the existing side preview pane, including old notebook prompts/quotes, lesson Markdown and inline code, questions/answers/feedback, revision requests, activity/diagram labels, notebook titles/outline, and Markdown/raw-text source previews. The chip shows the decoded basename; the tooltip and href carry the full decoded workspace-relative path, including spaces, JSON escapes, Unicode, and literal `#`/`%` characters; incomplete/malformed references stay plain. A Markdown link whose label is exactly its own reference also renders as a chip; other authored labels keep their text.
+- Other editable inputs (answers, titles) keep their raw text and show deduplicated file chips alongside; syntax-highlighted/diagram blocks keep their source and expose chips beneath. Search exposes the selected result's file chips outside its listbox. Previewing never sends a draft, selects an answer, renames a notebook, or triggers the enclosing navigation action. Existing authored links retain their destinations, code-copy text stays unchanged, and sandboxed HTML/PDF/image documents retain their native preview behavior.
 - While a turn is running, the Send button becomes `Stop` and calls `/abort`.
 - A 409 shows `Kyoshi is still answering` inline.
 
@@ -531,16 +497,16 @@ Return: for each relevant source, `path` + line range or page, a verbatim excerp
 - The selected notebook is `#/nb/<id>`. With an empty hash, select the newest notebook, creating one if there are none.
 
 ## Critical files & anchors
-- `/Users/julian/Documents/mcpq/mcpq.py:1337-1880`: `MATH_JS`, ported verbatim into `src/shared/grading/mq.js`.
-- `/Users/julian/Documents/mcpq/mcpq.py:35-780`: `SPEC` and `SKILL`, the source text for the teacher and examiner prompts.
-- `/Users/julian/Documents/learnharness/components/ai-elements/message.tsx:330-400` and `src/core/math-delims.ts`: the Streamdown + KaTeX config to port.
-- `/Users/julian/Documents/learnharness/src/agent/prompts/`: the teacher corpus; the selection is in step 10.
-- `/Users/julian/Documents/portfolio-hugo/assets/css/main.css:13-190` and `assets/fonts/`: tokens, base rules and fonts.
+- `mcpq.py:1337-1880`: `MATH_JS`, ported verbatim into `src/shared/grading/mq.js`.
+- `mcpq.py:35-780`: `SPEC` and `SKILL`, the source text for the teacher and examiner prompts.
+- learnharness `components/ai-elements/message.tsx:330-400` and `src/core/math-delims.ts`: the Streamdown + KaTeX config to port.
+- learnharness `src/agent/prompts/`: the teacher corpus; the selection is in step 10.
+- portfolio-hugo `assets/css/main.css:13-190` and `assets/fonts/`: tokens, base rules and fonts.
 
 ## Verification
 Prerequisites:
-- In `/Users/julian/Documents/kyoshi`, run `bun install && bun run build:web && bun link`.
-- `omp` must work with its default model, since `config.model` is null.
+- In the repo checkout, run `bun install && bun run build:web && bun link`.
+- The configured ACP command must be installed and authenticated to exercise teaching. The settings UI itself must remain usable without a working agent.
 
 1. **`bun test`:**
    - `test/grading.test.ts`:
@@ -550,21 +516,32 @@ Prerequisites:
      - `gradeMcq` with options [T,F,T]: selection [0] → false, [0,2] → true.
      - `validateQuestion` on a short question with answer `"2**"` reports `answer "2**"`.
      - An mcq with no correct option reports `no option is marked correct`.
+     - An mcq whose correct option is clearly the longest is rejected; a slightly longer correct option, or a select-all set with a short correct option, passes.
+   - `test/mcq-verifier.test.ts` (fake ACP injected through `createAgent`):
+     - A fresh disposable session solves blind from prompt+indexed options (no key), then reviews the key and explanation; local defects, solver/key disagreement, ambiguity, malformed output, agent refusal/error/abort, cancellation, timeout, and creation failure all return `ok:false` with a reason — never throw.
+     - Every exit path kills/closes the agent and removes the temporary session directory; a single surrounding Markdown JSON fence is tolerated.
    - `test/turns.test.ts`:
-     - Replay `rpc-turn.jsonl` through a fake `OmpProcess` that has the same interface and emits the recorded frames. Expect one prompt cell, content markdown equal to the concatenated `text_delta`s, the turn `completed`, and one activity entry per recorded non-host `tool_execution_start`.
-     - A synthetic `pose_question` `host_tool_call` mid-stream yields content → question → content.
+     - Replay historical normalized events through an injected fake agent. Expect one prompt cell, concatenated text deltas, a completed turn, and one activity entry per non-host tool call.
+     - A rejected mcq publishes no cell in memory, SSE, or storage and returns `Question not published: MCQ verification failed: …`; an accepted one publishes exactly once. `short`/`free` publish without running the verifier.
+     - Stop during verification (publication or revision) aborts, and a late `{ok:true}` verdict publishes nothing. An mcq prompt revision rejected by verification keeps the original prompt and learner answer and fails the edit with `Could not commit revision; the original cell was kept: …`; a wording-only revision that verifies commits and exports.
+     - MCQ submission yields one feedback/lesson cell followed by its next question; a post-tool recap adds no duplicate content, SSE cell, or Markdown export. The following turn can stream normally. Question-first recorded turns retain their only explanation, placed above the question. A retried identical `pose_question` is verified and posted once, and its answer prompt carries no earlier-question placement note.
      - Answering both questions of a 2-question turn sends exactly one `answers` prompt, containing both cell ids.
      - Answering again returns 409.
+     - Ask revises the selected passage in its existing cell, provides the full current source to the agent, preserves unrelated learner annotations and original `turnId`, and persists/exports the new source with no extra cells or thread.
+     - Exercise each allowed field, including answered questions and empty tensor captions; options, answers, responses, feedback, diagram source, and legacy thread parents stay unchanged.
+     - Ambiguous (including overlapping), missing, empty-on-nonempty, malformed, or no-op edits fail without changes. Abort after staged replacements, model error, and failed persistence all retain the original; completed-without-change reports an error. `parentId` without `quote` still creates an ordinary legacy reply.
    - `test/outline.test.ts`: markdown ``"## A\n```\n## not\n```\n### B"`` gives `A` (level 2, `-h0`) and `B` (level 3, `-h1`). A thread cell is excluded, and its root has `threadCount: 1`.
    - `test/workspace.test.ts`:
      - A second `initWorkspace` leaves `config.json` unchanged.
      - `findWorkspace(tmp/a/b)` returns `tmp`.
      - The sources guard rejects `../x`, `.kyoshi/config.json` and a symlink pointing outside the root.
-   - `test/examiner-schema.test.ts`: the examiner `output` items schema deep-equals the `pose_question` `parameters`.
+     - A config without `agentCommand`, or with `null`, has no agent; `initWorkspace(dir, command)` seeds a new config or replaces only the command of an existing one.
+   - `test/agent-registry.test.ts`: malformed launch fields are dropped; listed CLIs on `PATH` run from it (binary, `npx.bin`, `system`) and others list as not installed with no command; agents without a build for this platform are unavailable; manual entries list without a command; an unreachable hosted list falls back to the bundled `agents.json`.
+   - `test/http.test.ts`: with no agent, prompts and agent routes return 409 `agent_not_configured` without creating a turn; choosing an unknown or not-installed listed agent returns 400 and saves nothing; choosing an installed one by id saves its command and the next prompt teaches.
 2. **CLI:**
    - Setup: `mkdir -p /tmp/kdemo && cd /tmp/kdemo`, then write a `notes.md` containing `## Bayes' theorem`, `$$P(A\mid B)=\frac{P(B\mid A)P(A)}{P(B)}$$` and a worked example.
    - `kyoshi serve` prints `No kyoshi workspace found…` and exits 1.
-   - `kyoshi init` prints `Initialized kyoshi workspace in /tmp/kdemo/.kyoshi`, and `.kyoshi/.gitignore` contains `*`.
+   - `kyoshi init` prints `Initialized kyoshi workspace in /tmp/kdemo/.kyoshi` and that the web app will ask for an agent; `.kyoshi/.gitignore` contains `*`. `kyoshi init --agent "<command>"` prints the saved command.
    - Running `kyoshi init` again prints `already exists`.
    - `kyoshi serve --port 4777` prints `Kyoshi serving /tmp/kdemo at http://127.0.0.1:4777`.
    - A second `kyoshi serve` in another shell prints `already serving`.
@@ -578,25 +555,28 @@ Prerequisites:
      - the notebook title equals the start of the prompt.
    - Answer the mcq wrongly and the short answer correctly. Type `$P(A\mid B)$ is …` into the free answer and check that the preview renders KaTeX.
    - After the third submission, exactly one `answers` turn runs, and the free cell shows a verdict and feedback. This proves `grade_response`.
-   - Select a phrase in the first content cell, use `Ask about this`, and send `why is the denominator there?`. The reply renders as a thread under that cell (not at the bottom), and its outline item shows a thread badge.
+   - Select a phrase in the first content cell, use `Ask about this`, and send `why is the denominator there?`. The cell shows revision progress and then integrates the explanation at that passage. No reply cells/thread/badge are added, the view stays at the original cell, and unrelated text and learner annotations remain intact. Reload and inspect the JSON/Markdown export to confirm the same revised source.
    - Press `Stop` mid-answer: the footer reads `Stopped`.
+   - Stop an Ask revision after it has begun: its original source remains unchanged and its cell shows the stopped state. An invalid/no-change revision instead shows its error without changing source.
    - Toggle dark mode: the dark tokens apply and survive a reload.
 4. **Persistence:**
    - Press Ctrl-C: `.kyoshi/server.lock` is removed.
    - Run `kyoshi serve` again: the notebook reloads with all cells and responses.
-   - Ask `what did I get wrong earlier?`: the reply names the mcq, which proves the omp session resumed from `.kyoshi/sessions/<id>/`.
+   - Continue a prior lesson after reconnecting: verify session loading produces no duplicate cells and the next reply retains notebook context.
    - `.kyoshi/notebooks/<id>.md` contains `## Q1` with `- [x]` lines, and `mcpq check .kyoshi/notebooks/<id>.md` exits 0.
 
 ## Assumptions & contingencies
 Defaults (each can be overridden):
 - **Storage:** JSON is the source of truth, with a `.md` export rewritten on every save.
-- **Asking about an earlier cell:** the answer renders as an inline thread under that cell.
+- **Asking about an earlier cell:** revise the relevant passage in that existing cell; legacy threads remain readable and explicit unquoted thread replies are supported.
 - **Stack:** Bun + Vite React, installed as a global CLI.
 - **Question types:** all three. Free response has a live LaTeX preview.
-- **omp:** one process and one session directory per notebook.
+- **ACP:** one configured agent process and one session record per notebook; the command is workspace-wide. No agent is chosen by default.
 
-Contingencies if omp behaves differently at execution time:
-- **Delta frames:** if the step 4 fixture shows `message_update` frames without `assistantMessageEvent.delta` under `messageUpdates:"delta"`, drop that `set_event_filter` and derive deltas by diffing `message.content` text per `messageId`.
-- **Subagents not loading:** if `librarian`/`examiner` don't show up in the `task` tool description (check `get_state` → `data.systemPrompt`), copy `omp/agents/*.md` into `<root>/.kyoshi/ext/agents/` plus `ext/index.ts` at serve start, and pass `-e <root>/.kyoshi/ext` instead.
-- **Tool use breaks under `--system-prompt`:** if the fixture run shows the model no longer using tools correctly, switch to `--append-system-prompt` with the same file.
-- **Tool errors not surfaced:** if a `host_tool_result` with `isError:true` doesn't reach the model as an error, return the text without `isError`, prefixed `ERROR: `.
+Compatibility limits:
+- ACP agents must support stdio JSON-RPC and MCP stdio servers. Agent-specific flags belong in `agentCommand`.
+- Model/effort/fast controls depend on the agent's advertised configuration; absent capabilities are not simulated.
+- Agents without session loading start a new conversation seeded with visible notebook content. Agent-private thoughts/tool history are not portable across providers.
+- Notebooks created through the earlier omp RPC transport are not converted into ACP sessions; existing notebook content/answers remain intact and seed the first ACP conversation.
+- Authenticate with the selected agent's CLI. Kyoshi does not host provider login flows or isolate untrusted agent commands.
+- **MCQ verification is best effort, not a proof.** It uses that same configured agent (fresh session, no teacher prompt/history/notebook tools, native permissions) under a 120 s bound. Verifier failure, timeout, ambiguity, or disagreement rejects publication and MCQ prompt revisions (fail closed), but an unsound question the verifier cannot detect can still publish; the teacher is instructed to solve first and keep every field consistent.

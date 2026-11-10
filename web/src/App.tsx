@@ -3,10 +3,9 @@
  * composer (inline in the empty state, docked otherwise) and a coordinated
  * file preview pane. Selection inside a cell offers "Ask about this". */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { cellSourceText } from "@shared/cells";
 import type { Cell, CellId, Turn } from "@shared/types";
 import { extractOutline } from "@shared/outline";
-import { createNotebook, listSources, listWorkspace, patchNotebook, postResponse, type WorkspaceInfo } from "./api";
+import { createNotebook, getWorkspaceSettings, listSources, listWorkspace, patchNotebook, postResponse, type WorkspaceInfo } from "./api";
 import { useNotebook } from "./useNotebook";
 import { SourceOpenContext } from "./source-context";
 import { NotebookActionsContext } from "./actions";
@@ -15,11 +14,15 @@ import { Header } from "./components/Header";
 import { LeftRail } from "./components/LeftRail";
 import { SourcePane, type SourcePaneState } from "./components/SourcePane";
 import { WorkspacePanes } from "./components/WorkspacePanes";
+import { WorkspaceSettings } from "./components/WorkspaceSettings";
 import { Composer } from "./components/Composer";
+import type { MentionInputHandle } from "./components/MentionInput";
 import { EmptyState } from "./components/EmptyState";
 import { CellContent, CellFrame } from "./cells/CellFrame";
 import { ActivityLine } from "./cells/ActivityLine";
 import { Thread } from "./cells/Thread";
+import { CellRevisionContext, type RevisionSubmission } from "./cells/CellRevision";
+import { SearchPalette } from "./components/SearchPalette";
 
 // Theme before first paint of the app tree.
 if (localStorage.getItem("theme") === "dark") {
@@ -37,16 +40,48 @@ export function App() {
 	const [id, setId] = useState<string | null>(notebookIdFromHash());
 	const [anchor, setAnchor] = useState<AskAnchor | null>(null);
 	const [draft, setDraft] = useState("");
-	const composerRef = useRef<HTMLTextAreaElement>(null);
+	const [revisionSubmission, setRevisionSubmission] = useState<RevisionSubmission | null>(null);
+	const composerRef = useRef<MentionInputHandle>(null);
 	const [sourcePane, setSourcePane] = useState<SourcePaneState | null>(null);
+	const [settingsOpen, setSettingsOpen] = useState(false);
 	const notebookRef = useRef<HTMLElement>(null);
 	const nearBottom = useRef(true);
 	const [railOpen, setRailOpen] = useState(false);
+	const [railCollapsed, setRailCollapsed] = useState(() => {
+		try { return localStorage.getItem("kyoshi.navigation-collapsed") === "1"; } catch { return false; }
+	});
+	// Docked sidebar (≥1024px) folds away; below that it is an overlay drawer.
+	const toggleRail = useCallback(() => {
+		if (!window.matchMedia("(min-width: 1024px)").matches) {
+			setRailOpen((v) => !v);
+			return;
+		}
+		setRailCollapsed((v) => !v);
+	}, []);
+	useEffect(() => {
+		try { localStorage.setItem("kyoshi.navigation-collapsed", railCollapsed ? "1" : "0"); } catch { /* Storage may be disabled. */ }
+	}, [railCollapsed]);
+	const [searchOpen, setSearchOpen] = useState(false);
+	useEffect(() => {
+		const onKey = (event: KeyboardEvent) => {
+			if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+			const key = event.key.toLowerCase();
+			if (key === "b") {
+				event.preventDefault();
+				toggleRail();
+			} else if (key === "k") {
+				event.preventDefault();
+				setSearchOpen((v) => !v);
+			}
+		};
+		window.addEventListener("keydown", onKey);
+		return () => window.removeEventListener("keydown", onKey);
+	}, [toggleRail]);
 	const [selectionPopup, setSelectionPopup] = useState<
 		{ x: number; y: number; cellId: CellId; text: string } | null
 	>(null);
 
-	const { notebook, upsertCell, setTeachingMode, modeSaving, modeError, agent, agentError, setAgent } = useNotebook(id);
+	const { notebook, upsertCell, setTeachingMode, modeSaving, modeError, agent, agentError, setAgent, refreshAgent } = useNotebook(id);
 
 	const openSource = useCallback((path: string, fragment?: string) => {
 		setSourcePane({ source: { path, fragment } });
@@ -83,8 +118,24 @@ export function App() {
 		};
 	}, [id, notebook?.title]);
 
+	// A workspace with no agent yet opens the agent picker once on load.
+	useEffect(() => {
+		let alive = true;
+		getWorkspaceSettings()
+			.then((settings) => {
+				if (alive && settings.agentCommand === null) setSettingsOpen(true);
+			})
+			.catch(() => {});
+		return () => {
+			alive = false;
+		};
+	}, []);
+
 	// An ask anchor belongs to the notebook it was set in.
-	useEffect(() => setAnchor(null), [id]);
+	useEffect(() => {
+		setAnchor(null);
+		setRevisionSubmission(null);
+	}, [id]);
 
 	// Empty hash → newest notebook, creating one if none exist.
 	useEffect(() => {
@@ -149,25 +200,40 @@ export function App() {
 		}
 		return set;
 	}, [cells]);
+	const revisions = useMemo(() => {
+		const map = new Map<string, Turn>();
+		for (const turn of Object.values(notebook?.turns ?? {})) {
+			if (turn.edit) map.set(turn.edit.cellId, turn);
+		}
+		return map;
+	}, [notebook?.turns]);
 	const running = useMemo(
 		() => Object.values(notebook?.turns ?? {}).some((t) => t.status === "running"),
 		[notebook],
 	);
 	// A running turn with no assistant cell yet: shown as a "Thinking…" row
-	// where its reply will appear (end of the notebook, or its thread).
+	// where its reply will appear (below its anchor, its thread, or the end).
 	const pendingTurn = useMemo<Turn | undefined>(
 		() =>
 			Object.values(notebook?.turns ?? {}).find(
-				(t) => t.status === "running" && !firstAssistantOfTurn.has(t.id),
+				(t) => t.status === "running" && !t.edit && !firstAssistantOfTurn.has(t.id),
 			),
 		[notebook, firstAssistantOfTurn],
 	);
+	// Top-level "Thinking…" row: below the answered questions for an in-place
+	// answers turn, else at the end of the notebook.
+	const pendingAfter =
+		pendingTurn && !pendingTurn.parentId
+			? topLevel.some((c) => c.id === pendingTurn.after) ? pendingTurn.after : "end"
+			: undefined;
 
-	// Auto-scroll only when already within 200px of the bottom.
+	// Auto-scroll only when already within 200px of the bottom and the notebook
+	// grew at the end (in-place replies higher up must not move the view).
+	const lastCellId = cells.at(-1)?.id;
 	useEffect(() => {
 		const pane = notebookRef.current;
 		if (pane && nearBottom.current) pane.scrollTo({ top: pane.scrollHeight });
-	}, [cells.length]);
+	}, [lastCellId]);
 
 	// Floating "Ask about this" on text selection inside a cell.
 	useEffect(() => {
@@ -236,7 +302,7 @@ export function App() {
 			modeSaving,
 			ask: (cell: Cell) => {
 				const root = rootIdOf(cell, byId);
-				setAnchor({ parentId: root, quote: { cellId: cell.id, text: cellSourceText(cell) } });
+				setAnchor({ parentId: root, quote: { cellId: cell.id, text: "" } });
 			},
 			askSelection: (cellId: string, text: string) => {
 				const cell = byId.get(cellId);
@@ -289,6 +355,8 @@ export function App() {
 			agent={agent}
 			agentError={agentError}
 			onAgent={setAgent}
+			onRevisionSubmission={setRevisionSubmission}
+			onNeedAgent={() => setSettingsOpen(true)}
 		/>
 	);
 
@@ -296,6 +364,7 @@ export function App() {
 		<div className="chrome app-root">
 			<SourceOpenContext.Provider value={openSource}>
 				<NotebookActionsContext.Provider value={actions}>
+					<CellRevisionContext.Provider value={{ turns: revisions, submission: revisionSubmission }}>
 					<div className={`rail-backdrop ${railOpen ? "rail-backdrop-open" : ""}`} onClick={() => setRailOpen(false)} />
 					<WorkspacePanes navigation={<LeftRail
 						courseName={workspace?.name ?? ""}
@@ -313,7 +382,7 @@ export function App() {
 						onBrowseSources={browseSources}
 						onClose={() => setRailOpen(false)}
 						open={railOpen}
-					/>} preview={sourcePane ? <SourcePane state={sourcePane} onClose={closeSourcePane} onOpen={openSource} /> : null}>
+					/>} navigationCollapsed={railCollapsed} preview={sourcePane ? <SourcePane state={sourcePane} onClose={closeSourcePane} onOpen={openSource} /> : null}>
 					<main className="notebook-main" ref={notebookRef} onScroll={(event) => {
 						const pane = event.currentTarget;
 						nearBottom.current = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 200;
@@ -322,13 +391,15 @@ export function App() {
 						<Header
 							title={notebook?.title ?? null}
 							onRename={(title) => notebook && rename(notebook.id, title)}
-							onToggleRail={() => setRailOpen((v) => !v)}
+							onToggleRail={toggleRail}
 							running={running}
 							teachingMode={notebook?.teachingMode ?? "standard"}
 							modeDisabled={!notebook || running || modeSaving}
 							modeSaving={modeSaving}
 							modeError={modeError}
 							onToggleMode={() => void setTeachingMode(notebook?.teachingMode === "adhd" ? "standard" : "adhd")}
+							onOpenSettings={() => setSettingsOpen(true)}
+							onOpenSearch={() => setSearchOpen(true)}
 						/>
 						<div className="notebook-column">
 							{notebook === null ? (
@@ -339,12 +410,10 @@ export function App() {
 									sourceCount={sourceCount}
 									onBrowseSources={browseSources}
 									onStarter={(text) => {
-										setDraft(text);
 										const el = composerRef.current;
-										if (el) {
-											el.focus();
-											requestAnimationFrame(() => el.setSelectionRange(text.length, text.length));
-										}
+										if (!el) return setDraft(text);
+										el.focus();
+										el.edit(text, text.length);
 									}}
 								>
 									{composer}
@@ -364,10 +433,11 @@ export function App() {
 												!streamingTurns.has(cell.turnId);
 											return (
 												<div key={cell.id}>
-													<CellFrame cell={cell} index={i + 1}>
+													<CellFrame cell={cell}>
 														{isFirstAssistant && turn && <ActivityLine turn={turn} thinking={thinking} />}
 														<CellContent
 															cell={cell}
+															number={i + 1}
 															turnError={turn?.status === "error" ? turn.error : undefined}
 														/>
 													</CellFrame>
@@ -380,12 +450,17 @@ export function App() {
 															pendingTurn={threadPending}
 														/>
 													)}
+													{pendingAfter === cell.id && (
+														<div className="pending-cell">
+															<ActivityLine turn={pendingTurn!} thinking />
+														</div>
+													)}
 												</div>
 											);
 										})}
-										{pendingTurn && !pendingTurn.parentId && (
+										{pendingAfter === "end" && (
 											<div className="pending-cell">
-												<ActivityLine turn={pendingTurn} thinking />
+												<ActivityLine turn={pendingTurn!} thinking />
 											</div>
 										)}
 									</div>
@@ -395,6 +470,25 @@ export function App() {
 						</div>
 					</main>
 					</WorkspacePanes>
+					{settingsOpen && (
+						<WorkspaceSettings
+							onClose={() => setSettingsOpen(false)}
+							onSaved={() => void refreshAgent()}
+						/>
+					)}
+					{searchOpen && (
+						<SearchPalette
+							outline={outline}
+							cellLabel={(cellId) => {
+								const cell = byId.get(cellId);
+								const index = cell && indexOfCell.get(rootIdOf(cell, byId));
+								return index === undefined ? "" : `[${index}]`;
+							}}
+							contentRoot={notebookRef.current}
+							onNavigate={navigateTo}
+							onClose={() => setSearchOpen(false)}
+						/>
+					)}
 					{selectionPopup && (
 						<button
 							type="button"
@@ -410,6 +504,7 @@ export function App() {
 							Ask about this
 						</button>
 					)}
+					</CellRevisionContext.Provider>
 				</NotebookActionsContext.Provider>
 			</SourceOpenContext.Provider>
 		</div>
