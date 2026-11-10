@@ -1,6 +1,7 @@
 /** Turn runner: drives omp turns, folds RPC frames into notebook cells (step 5 of KYOSHI_PLAN.md). */
 import path from "node:path";
 import { gradeMcq, gradeShort } from "../shared/grading/index.ts";
+import type { Question, QuestionResponse } from "../shared/cells/question.ts";
 import {
 	newId,
 	type AgentDefaults,
@@ -12,8 +13,6 @@ import {
 	type CellId,
 	type Notebook,
 	type NotebookMeta,
-	type Question,
-	type QuestionResponse,
 	type ServerEvent,
 	type TeachingMode,
 	type Turn,

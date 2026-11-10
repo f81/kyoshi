@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OmpProcess, type RpcFrame } from "../../src/server/omp.ts";
 import { runHostTool, TOOL_DEFS, type HostToolTarget } from "../../src/server/tools.ts";
-import { newId, type Question } from "../../src/shared/types.ts";
+import type { Question } from "../../src/shared/cells/question.ts";
+import { newId } from "../../src/shared/types.ts";
 
 const TIMEOUT_MS = 180_000;
 const TEACHER_WAIT_MS = 300_000;

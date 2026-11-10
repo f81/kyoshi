@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { modelOf } from "../shared/cells/index.ts";
 import type { Cell, Notebook, NotebookMeta } from "../shared/types.ts";
 import { newId } from "../shared/types.ts";
 
@@ -7,54 +8,6 @@ import { newId } from "../shared/types.ts";
 export function normalizeNotebook(nb: Notebook): Notebook {
 	nb.teachingMode ??= "standard";
 	return nb;
-}
-
-function callout(type: string, title: string, body: string[], collapsed = false): string[] {
-	const head = `> [!${type}]${collapsed ? "-" : ""}${title ? ` ${title}` : ""}`;
-	return [head, ...body.map((l) => `> ${l}`)];
-}
-
-function renderCellMarkdown(cell: Cell, questionNo: number): string[] {
-	if (cell.kind === "prompt") {
-		const body: string[] = [];
-		if (cell.quote && cell.quote.text) body.push(cell.quote.text, "");
-		body.push(cell.text);
-		return [...callout("question", "You", body), ``];
-	}
-	if (cell.kind === "content") {
-		return [cell.markdown, ``];
-	}
-	const q = cell.question;
-	const lines: string[] = [`## Q${questionNo}`, ``, q.prompt, ``];
-	if (q.type === "mcq") {
-		for (const opt of q.options) lines.push(`- [${opt.correct ? "x" : " "}] ${opt.text}`);
-		lines.push(``, ...callout("explanation", "", q.explanation.split("\n")), ``);
-	} else if (q.type === "short") {
-		lines.push(
-			`answer: ${q.answers.join(", ")}`,
-			``,
-			...callout("explanation", "", q.explanation.split("\n")),
-			``,
-		);
-	} else {
-		lines.push(...callout("example", "Model answer", q.modelAnswer.split("\n"), true), ``);
-	}
-	if (cell.response) {
-		lines.push(...callout("note", "Your answer", responseSummary(cell).split("\n")), ``);
-	}
-	return lines;
-}
-
-function responseSummary(cell: Extract<Cell, { kind: "question" }>): string {
-	const r = cell.response;
-	if (!r) return "";
-	if (r.type === "mcq") {
-		const opts = cell.question.type === "mcq" ? cell.question.options : [];
-		const chosen = r.selected.map((i) => opts[i]?.text ?? `#${i}`).join("; ");
-		return `${chosen} — ${r.correct ? "correct" : "incorrect"}`;
-	}
-	if (r.type === "short") return `${r.input} — ${r.correct ? "correct" : "incorrect"}`;
-	return r.text;
 }
 
 function threadCells(nb: Notebook, rootId: string): Cell[] {
@@ -77,11 +30,11 @@ export function renderNotebookMarkdown(nb: Notebook): string {
 	let questionNo = 0;
 	for (const cell of nb.cells) {
 		if (cell.parentId) continue;
-		const isQuestion = cell.kind === "question";
-		parts.push(...renderCellMarkdown(cell, isQuestion ? ++questionNo : questionNo));
+		const model = modelOf(cell);
+		parts.push(...model.toMarkdown(cell, { number: model.numbered ? ++questionNo : questionNo }));
 		const thread = threadCells(nb, cell.id);
 		if (thread.length > 0) {
-			const body = thread.flatMap((c) => renderCellMarkdown(c, questionNo));
+			const body = thread.flatMap((c) => modelOf(c).toMarkdown(c, { number: questionNo }));
 			parts.push(`> [!quote]- Thread`, ...body.map((l) => `> ${l}`), ``);
 		}
 	}

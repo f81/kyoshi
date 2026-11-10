@@ -1,5 +1,5 @@
 import { MQ } from "./mq.js";
-import type { Question } from "../types.ts";
+import type { Question } from "../cells/question.ts";
 
 export function gradeMcq(
 	q: { options: { correct: boolean }[] },

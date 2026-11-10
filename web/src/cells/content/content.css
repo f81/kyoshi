@@ -1,0 +1,21 @@
+/* Assistant content cell (prose itself is .prose-k in styles.css). */
+.content-cell .stream-caret {
+	display: inline-block;
+	width: 7px;
+	height: 1em;
+	vertical-align: text-bottom;
+	background: var(--strong);
+	margin-left: 2px;
+	animation: k-blink 1s steps(1) infinite;
+}
+.cell-footer {
+	font-size: 12.5px;
+	color: var(--mut);
+	margin-top: 0.5rem;
+}
+.cell-footer-error {
+	color: #d97706;
+}
+.dark .cell-footer-error {
+	color: #fbbf24;
+}

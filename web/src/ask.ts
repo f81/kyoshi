@@ -1,4 +1,4 @@
-/** Shared ask-flow types and cell text helpers. */
+/** Shared ask-flow types and helpers. */
 import type { Cell, CellId } from "@shared/types";
 
 /** Composer anchor: replies become a thread under `parentId`. */
@@ -17,16 +17,6 @@ export function rootIdOf(cell: Cell, byId: Map<CellId, Cell>): CellId {
 		current = parent;
 	}
 	return current.id;
-}
-
-/** The text an "Ask" on this cell quotes: first 1500 chars of the cell's
- * markdown / prompt / question prompt. */
-export function cellSourceText(cell: Cell): string {
-	let text: string;
-	if (cell.kind === "prompt") text = cell.text;
-	else if (cell.kind === "content") text = cell.markdown;
-	else text = cell.question.prompt;
-	return text.slice(0, 1500);
 }
 
 export function clip(text: string, max: number): string {

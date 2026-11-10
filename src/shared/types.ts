@@ -1,5 +1,9 @@
 /** Browser-safe shared types (step 3 of KYOSHI_PLAN.md). */
 
+import type { ContentCell } from "./cells/content.ts";
+import type { PromptCell } from "./cells/prompt.ts";
+import type { QuestionCell } from "./cells/question.ts";
+
 /** "c_" + Date.now().toString(36) + "_" + 6 random hex; notebook ids use "nb_" + same. */
 export type CellId = string;
 
@@ -79,54 +83,8 @@ export interface CellBase {
 	parentId?: CellId;
 }
 
-export type Cell =
-	| (CellBase & {
-			kind: "prompt";
-			text: string;
-			quote?: { cellId: CellId; text: string };
-	  })
-	| (CellBase & {
-			kind: "content";
-			markdown: string;
-			status: "streaming" | "done" | "aborted" | "error";
-	  })
-	| (CellBase & {
-			kind: "question";
-			question: Question;
-			response?: QuestionResponse;
-	  });
-
-export type Question =
-	| {
-			type: "mcq";
-			prompt: string;
-			options: { text: string; correct: boolean }[];
-			explanation: string;
-	  }
-	| {
-			type: "short";
-			prompt: string;
-			answers: string[];
-			tolerance?: { abs: number } | { rel: number };
-			log?: "e" | "2" | "10";
-			explanation: string;
-	  }
-	| {
-			type: "free";
-			prompt: string;
-			rubric: string;
-			modelAnswer: string;
-	  };
-
-export type QuestionResponse =
-	| { type: "mcq"; selected: number[]; correct: boolean; at: string }
-	| { type: "short"; input: string; correct: boolean; at: string }
-	| {
-			type: "free";
-			text: string;
-			at: string;
-			feedback?: { verdict: "correct" | "partial" | "incorrect"; markdown: string };
-	  };
+/** Every cell kind; each is defined in `src/shared/cells/<kind>.ts`. */
+export type Cell = PromptCell | ContentCell | QuestionCell;
 
 export type ServerEvent =
 	| { type: "snapshot"; notebook: Notebook }

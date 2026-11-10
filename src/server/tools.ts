@@ -1,6 +1,6 @@
 /** Host tool definitions and dispatch (step 6 of KYOSHI_PLAN.md). */
 import { validateQuestion, type QuestionArgs } from "../shared/grading/index.ts";
-import type { Question } from "../shared/types.ts";
+import type { Question } from "../shared/cells/question.ts";
 import type { HostToolResult, RpcHostToolDefinition } from "./omp.ts";
 
 const POSE_QUESTION_PARAMETERS = {

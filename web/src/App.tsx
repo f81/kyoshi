@@ -3,13 +3,14 @@
  * composer (inline in the empty state, docked otherwise) and a coordinated
  * file preview pane. Selection inside a cell offers "Ask about this". */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { cellSourceText } from "@shared/cells";
 import type { Cell, CellId, Turn } from "@shared/types";
 import { extractOutline } from "@shared/outline";
 import { createNotebook, listSources, listWorkspace, patchNotebook, postResponse, type WorkspaceInfo } from "./api";
 import { useNotebook } from "./useNotebook";
 import { SourceOpenContext } from "./source-context";
 import { NotebookActionsContext } from "./actions";
-import { AskAnchor, cellSourceText, rootIdOf } from "./ask";
+import { AskAnchor, rootIdOf } from "./ask";
 import { Header } from "./components/Header";
 import { LeftRail } from "./components/LeftRail";
 import { SourcePane, type SourcePaneState } from "./components/SourcePane";

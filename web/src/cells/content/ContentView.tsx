@@ -1,16 +1,12 @@
 /** Assistant content: Markdown in .prose-k, heading anchors assigned after
  * each render, blinking caret while streaming, Stopped / error footers. */
 import { useEffect, useRef } from "react";
-import type { Cell, Turn } from "@shared/types";
-import { Markdown } from "../md/Markdown";
+import type { ContentCell } from "@shared/cells/content";
+import { Markdown } from "../../md/Markdown";
+import type { CellViewProps } from "../registry";
+import "./content.css";
 
-export function ContentCell({
-	cell,
-	turnError,
-}: {
-	cell: Extract<Cell, { kind: "content" }>;
-	turnError?: string;
-}) {
+export function ContentView({ cell, turnError }: CellViewProps<ContentCell>) {
 	const ref = useRef<HTMLDivElement>(null);
 
 	useEffect(() => {

@@ -2,12 +2,11 @@
  * gutter chip `[n]` (top-level only) and a hover toolbar with ghost Ask /
  * Copy markdown buttons. Thread cells render without the gutter number. */
 import { useState, type ReactNode } from "react";
+import { cellSourceText } from "@shared/cells";
 import type { Cell } from "@shared/types";
 import { useNotebookActions } from "../actions";
-import { cellSourceText } from "../ask";
-import { ContentCell } from "./ContentCell";
-import { PromptCell } from "./PromptCell";
-import { QuestionCell } from "./QuestionCell";
+import "./cells.css";
+import { viewOf } from "./registry";
 
 export function CellFrame({
 	cell,
@@ -54,11 +53,6 @@ export function CellContent({
 	cell: Cell;
 	turnError?: string;
 }) {
-	if (cell.kind === "prompt") {
-		return <PromptCell cell={cell} />;
-	}
-	if (cell.kind === "content") {
-		return <ContentCell cell={cell} turnError={turnError} />;
-	}
-	return <QuestionCell cell={cell} />;
+	const View = viewOf(cell);
+	return <View cell={cell} turnError={turnError} />;
 }

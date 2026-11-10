@@ -6,7 +6,8 @@ import type { HostToolCall, HostToolResult, PromptOutcome, RpcAgentState, RpcFra
 import { NotebookStore } from "../src/server/store.ts";
 import { runHostTool } from "../src/server/tools.ts";
 import { TurnError, TurnRunner } from "../src/server/turns.ts";
-import type { Cell, Notebook, Question, ServerEvent, TeachingMode } from "../src/shared/types.ts";
+import type { Question } from "../src/shared/cells/question.ts";
+import type { Cell, Notebook, ServerEvent, TeachingMode } from "../src/shared/types.ts";
 
 const NON_EVENT_FRAMES = new Set(["ready", "response", "prompt_result", "host_tool_result"]);
 

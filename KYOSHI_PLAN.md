@@ -482,17 +482,20 @@ Return: for each relevant source, `path` + line range or page, a verbatim excerp
   - `.pdf` files use `<iframe src="/api/sources/raw?path=…#page=n">`; images use `<img>`. Other text stays line-numbered.
   - A **Course files** tab lists `/api/sources`; clicking a file opens it.
 
-**Cells** (`web/src/cells/`):
+**Cells** — one module per kind, split into a browser-safe model and a view:
+- `src/shared/cells/<kind>.ts`: the cell's data type plus a `CellModel` (`sourceText` for Ask/Copy, `toMarkdown` for the `.md` export, `outline` for the left rail, `numbered` for `## Q<n>`). `src/shared/cells/index.ts` holds the exhaustive `cellModels` registry; `Cell` in `src/shared/types.ts` is the union of the kind types.
+- `web/src/cells/<kind>/`: the view component and its CSS (imported by the view), registered in the exhaustive `cellViews` map in `web/src/cells/registry.ts`. Kind-agnostic chrome (frame, toolbar, threads, activity line) lives in `web/src/cells/` with `cells.css`.
+- Adding a kind: type + model, add to the `Cell` union, register in both maps (tsc flags a missing entry), then create the cell where it originates (host tool / `TurnRunner`).
 - **Shared frame:** each top-level cell is `<section id="cell-<id>">`, separated by 1px `--divider` rules.
   - The left gutter has a mono chip `[n]` (the 1-based top-level index, `tabular-nums`, `--sub`).
   - A hover toolbar has ghost buttons `Ask` and `Copy markdown` in the portfolio `.project-link-btn` style at 12px.
-- **`PromptCell`:** an uppercase `YOU` label, then the text in `--mut2` at 15px weight 500. If the cell has a `quote`, render it first as a blockquote.
-- **`ContentCell`:** `<Markdown>` inside `.prose-k`.
+- **`PromptView`:** an uppercase `YOU` label, then the text in `--mut2` at 15px weight 500. If the cell has a `quote`, render it first as a blockquote.
+- **`ContentView`:** `<Markdown>` inside `.prose-k`.
   - After each render, a `useEffect` sets ids `${cellId}-h${i}` on the cell's `h1,h2,h3` in DOM order.
   - While streaming, show a blinking caret.
   - `aborted` adds a muted footer `Stopped`; `error` adds the turn's error text.
 - **Activity line:** above the first assistant cell of each turn, one collapsible 12px `--mut` line, `consulted N sources ▸`, which expands to the labels. While the turn runs with no streaming cell, it reads `thinking…` with the running dot.
-- **`QuestionCell`:** the prompt renders through `<Markdown>`.
+- **`QuestionView`:** the prompt renders through `<Markdown>`.
   - **mcq:**
     - Options are card rows. Use radios when exactly one option is correct; otherwise checkboxes, with the label `Select all that apply`.
     - Render option text through `<Markdown>` too, so inline/display LaTeX and Markdown formatting work before and after answering.

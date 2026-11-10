@@ -4,10 +4,12 @@
  * explanation and (for free) model answer disclosure. */
 import { useEffect, useMemo, useRef, useState } from "react";
 import katex from "katex";
-import type { Cell, Question, QuestionResponse } from "@shared/types";
+import type { Question, QuestionCell, QuestionResponse } from "@shared/cells/question";
 import MQ from "@shared/grading/mq.js";
-import { Markdown } from "../md/Markdown";
-import { useNotebookActions } from "../actions";
+import { Markdown } from "../../md/Markdown";
+import { useNotebookActions } from "../../actions";
+import type { CellViewProps } from "../registry";
+import "./question.css";
 
 function VerdictBadge({ correct }: { correct: boolean }) {
 	return (
@@ -225,7 +227,7 @@ function FreeBody({ cellId, q, response }: { cellId: string; q: Extract<Question
 	);
 }
 
-export function QuestionCell({ cell }: { cell: Extract<Cell, { kind: "question" }> }) {
+export function QuestionView({ cell }: CellViewProps<QuestionCell>) {
 	return (
 		<div className="question-cell">
 			<div className="section-label">
