@@ -23,10 +23,10 @@ Kyoshi does not ship a model or favor a harness. It drives any coding agent that
 ## Install
 
 ```sh
-bun add -g @f81/kyoshi
+bun add -g github:f81/kyoshi
 ```
 
-The command is `kyoshi`.
+This installs the latest commit on `main`; there are no releases to pick. Update with `bun update -g @f81/kyoshi`. The command is `kyoshi`.
 
 ## Quick start
 
@@ -121,9 +121,9 @@ bun link              # puts `kyoshi` on your PATH, pointing at this checkout
 
 Server code lives in `src/server`, browser-safe code shared with the web app in `src/shared`, and the React app in `web/`. The teaching prompts sent to every agent are in `prompts/`. The full design spec is [`KYOSHI_PLAN.md`](KYOSHI_PLAN.md). Coding agents working on Kyoshi should start with [`AGENTS.md`](AGENTS.md) and the project skills in `.agents/skills/`.
 
-### Publishing
+### Shipping changes
 
-`bun publish` runs the `prepack` script, which rebuilds `dist/web`; the published package contains `bin`, `src`, `prompts`, `agents.json`, and the built web app. Its only runtime dependency is `@agentclientprotocol/sdk` — the web app's libraries are bundled at build time.
+Users install straight from `main`, so `main` must always carry a current build of the web app: `dist/web` is committed. After changing anything under `web/` (or `src/shared`, which the web app bundles), run `bun run build:web` and commit `dist/web` with the change. The build is deterministic, and the `Web build` GitHub Action fails when the committed `dist/web` doesn't match a fresh build. The only runtime dependency is `@agentclientprotocol/sdk`; the web app's libraries are bundled at build time.
 
 ### Maintaining the agent list
 

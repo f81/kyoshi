@@ -28,25 +28,14 @@
 	"bin": {
 		"kyoshi": "bin/kyoshi.ts"
 	},
-	"files": [
-		"bin",
-		"src",
-		"prompts",
-		"agents.json",
-		"dist/web"
-	],
 	"engines": {
 		"bun": ">=1.2"
-	},
-	"publishConfig": {
-		"access": "public"
 	},
 	"scripts": {
 		"dev:web": "vite --config web/vite.config.ts",
 		"build:web": "vite build --config web/vite.config.ts",
 		"typecheck": "tsc -p .",
-		"test": "bun test",
-		"prepack": "bun run build:web"
+		"test": "bun test"
 	},
 	"dependencies": {
 		"@agentclientprotocol/sdk": "^2.4.0"

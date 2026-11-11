@@ -71,7 +71,7 @@ Full route table and test inventory: `references/routes-and-tests.md`.
 | Web dev server (proxies `/api` → 127.0.0.1:4777) | `bun run dev:web` |
 | Run against a workspace | `bun /path/to/kyoshi/bin/kyoshi.ts serve --port 4790` with cwd = a folder containing `.kyoshi/` |
 
-After web changes: `bun run build:web` and reload the page — no server restart needed. Server changes need a restart.
+After web changes: `bun run build:web` and reload the page — no server restart needed. Server changes need a restart. `dist/web` is committed (users install from `main` with `bun add -g github:f81/kyoshi`); commit the rebuild with any change to `web/` or `src/shared`, or the `Web build` GitHub Action fails.
 
 ## Conventions
 

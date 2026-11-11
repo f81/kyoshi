@@ -7,4 +7,4 @@ Read the project skills in `.agents/skills/` before editing (`.claude/skills` li
 - `kyoshi-codebase/SKILL.md` — layout, data flow, conventions, verification. Read before changing `src/`, `web/`, `prompts/`, or `test/`.
 - `kyoshi-cells/SKILL.md` — adding or changing a notebook cell kind.
 
-Checks before calling work done: `bun run typecheck`, `bun test`, `bun run build:web`, then look at the change in a browser in light and dark mode.
+Checks before calling work done: `bun run typecheck`, `bun test`, `bun run build:web`, then look at the change in a browser in light and dark mode. Users install from `main`, so commit the rebuilt `dist/web` together with any change to `web/` or `src/shared`.

@@ -43,15 +43,16 @@ What to take from each source:
 - Look: a 48rem column, no shadows, 0.75rem-radius cards with a 1px `--card-border`, a 70px grid background (`layouts/partials/grid-background.html`), uppercase 12px section labels with `0.1em` tracking, and 600-weight titles with `-0.025em` tracking.
 
 ## Approach
-Runtime is Bun ≥1.2 with a `#!/usr/bin/env bun` shebang, and nothing else. The package is published as `@f81/kyoshi` (the unscoped `kyoshi` npm name belongs to an unrelated project) and installed globally (`bun add -g @f81/kyoshi`, or `bun link` from the repo); the command is `kyoshi` either way. Do the steps in order; each one leaves `bun test` green.
+Runtime is Bun ≥1.2 with a `#!/usr/bin/env bun` shebang, and nothing else. The package is named `@f81/kyoshi` but is not on the npm registry: users install it globally straight from the GitHub repo's `main` branch (`bun add -g github:f81/kyoshi`, updated with `bun update -g @f81/kyoshi`), or `bun link` from a checkout; the command is `kyoshi` either way. Bun runs no build step for git installs, so the built web app `dist/web` is committed (see step 1). Do the steps in order; each one leaves `bun test` green.
 
 ### 1. Repo skeleton and package
 - **`package.json`:**
-  - `"name":"@f81/kyoshi"`, `"type":"module"`, `"bin":{"kyoshi":"bin/kyoshi.ts"}`, `"files":["bin","src","prompts","dist/web"]`, `"engines":{"bun":">=1.2"}`, `"publishConfig":{"access":"public"}`, plus `repository`/`homepage`/`bugs` pointing at `github.com/f81/kyoshi`.
-  - Scripts: `"dev:web":"vite --config web/vite.config.ts"`, `"build:web":"vite build --config web/vite.config.ts"`, `"typecheck":"tsc -p ."`, `"test":"bun test"`, `"prepack":"bun run build:web"` (so both `bun pm pack` and `bun publish` ship a fresh `dist/web`).
-  - Dependencies: only `@agentclientprotocol/sdk` — the one package the server imports at runtime. Everything the web app uses is bundled into `dist/web` at pack time, so it is a dev dependency.
+  - `"name":"@f81/kyoshi"`, `"type":"module"`, `"bin":{"kyoshi":"bin/kyoshi.ts"}`, `"engines":{"bun":">=1.2"}`, plus `repository`/`homepage`/`bugs` pointing at `github.com/f81/kyoshi`.
+  - Scripts: `"dev:web":"vite --config web/vite.config.ts"`, `"build:web":"vite build --config web/vite.config.ts"`, `"typecheck":"tsc -p ."`, `"test":"bun test"`.
+  - Dependencies: only `@agentclientprotocol/sdk` — the one package the server imports at runtime. Everything the web app uses is bundled into `dist/web` at build time, so it is a dev dependency.
   - Dev dependencies: `vite`, `@vitejs/plugin-react`, `tailwindcss@^4`, `@tailwindcss/vite`, `typescript`, `@types/bun`, `@types/react`, `@types/react-dom`, and the web bundle's `react@^19`, `react-dom@^19`, `streamdown@^2.5`, `@streamdown/math@^1.0.2`, `@streamdown/code@^1.1.1`, `@streamdown/cjk@^1.0.3`, `remark-breaks@^4`, `katex`, `mermaid@^11`, `mdast-util-from-markdown@2.0.3`, `mdast-util-gfm`, `mdast-util-math@3.0.0`, `micromark-extension-gfm`, `micromark-extension-math@3.1.0`, `yaml`, `lucide-react`.
   - Keep the `katex` pin and `"overrides":{"katex":"$katex"}`, which pins katex 0.18.2 for `@streamdown/math`.
+- **`dist/web` is committed.** A git install gets the repository as committed and Bun installs no dev dependencies for it, so `main` must carry a current build: after any change the web app bundles (`web/`, `src/shared`), run `bun run build:web` and commit `dist/web` with it. The build is deterministic; `.github/workflows/web-build.yml` rebuilds on every push to `main` and pull request and fails when the committed `dist/web` differs.
 - **`tsconfig.json`:** strict, `moduleResolution:"bundler"`, `jsx:"react-jsx"`, path alias `@shared/*` → `src/shared/*`.
 - **`bin/kyoshi.ts`:** the shebang, then `import { main } from "../src/cli/main.ts"; process.exit(await main(process.argv.slice(2)));`.
 - **`.gitignore`:** `node_modules`, `dist`, `*.tgz`, `.DS_Store`, `graphify-out`.
@@ -419,8 +420,9 @@ Neither teaching mode requires agent-private subagents or a `task` tool. Noteboo
   - Left: the workspace name as an uppercase section label.
   - Right: a theme toggle (lucide `Moon`/`Sun`, 17px, rotates `-12deg` on hover) that writes `localStorage.theme`.
 - **Navigation pane:** starts at 16.5rem, with a resizable right divider (200–360px). Becomes a toggle drawer below 1024px. The header's sidebar button (lucide `PanelLeft`) and ⌘/Super+B fold the docked pane to zero width (animated, `inert` while folded, persisted as `localStorage["kyoshi.navigation-collapsed"]`) or, below 1024px, open/close the drawer.
-  - A `NOTEBOOKS` label, then the list by `updatedAt` with a `+ New` text button. Double-click a name to rename it inline (calls PATCH).
-  - An `OUTLINE` label, then the `extractOutline` items, indented by level, with prompt items muted and a thread-count badge on items that have threads.
+  - Below the course name, a centred VS Code-style icon tab strip (`role="tablist"`, ←/→/Home/End move between tabs) switches the pane between two views; the active tab gets `var(--strong)` and a 2px underline, and the choice persists as `localStorage["kyoshi.navigation-tab"]`.
+  - **Notebooks** tab (lucide `NotebookText`): a `NOTEBOOKS` label, a `+ New notebook` button, then the list by `updatedAt`. Double-click a name to rename it inline (calls PATCH).
+  - **Outline** tab (lucide `TableOfContents`): an `OUTLINE` label, then the `extractOutline` items, indented by level, with prompt items muted and a thread-count badge on items that have threads; an empty notebook shows `No headings or questions yet.`
   - The active item, tracked by an IntersectionObserver on the anchors, gets `var(--strong)` and a 1px underline bar.
   - Clicking an item runs `getElementById(anchor).scrollIntoView({behavior:"smooth", block:"start"})` and flashes the cell's background with `--hover-fill` for 800 ms.
 - **Notebook search** (`SearchPalette.tsx`, ranking in `web/src/search.ts`): ⌘/Super+K toggles a centred palette; the header's **Search ⌘K** button (lucide `Search` + `kbd` hint, icon-only below 640px) opens it too. An empty query lists the outline headings. Typing fuzzy-matches (fzf-style subsequence scoring, case-insensitive, any separator interchangeable) against outline headings and against every run of consecutive words in the rendered cells (top-level and thread, read from the DOM when the palette opens; math is matched as rendered).

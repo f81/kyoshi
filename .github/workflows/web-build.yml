@@ -1,0 +1,25 @@
+name: Web build
+
+# Users install from main (`bun add -g github:f81/kyoshi`) and get the committed dist/web,
+# so fail when it doesn't match a fresh build of the committed sources.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  dist-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run build:web
+      - name: Committed dist/web matches the build
+        run: |
+          git add -A dist/web
+          if ! git diff --cached --quiet -- dist/web; then
+            git diff --cached --stat -- dist/web
+            echo "::error::dist/web is out of date. Run 'bun run build:web' and commit dist/web."
+            exit 1
+          fi
