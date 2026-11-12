@@ -421,6 +421,7 @@ export class TurnRunner {
 			thinkingLevels,
 			fast: { enabled: state.fastModeEnabled === true, active: state.fastModeActive === true },
 			context: usage ? { tokens: usage.tokens, window: usage.contextWindow, percent: usage.percent } : null,
+			commands: state.commands ?? [],
 			...(state.capabilities ? { capabilities: state.capabilities } : {}),
 			prefs: { ...this.notebook.agent },
 			defaults: { ...this.opts.defaults },
@@ -547,6 +548,10 @@ export class TurnRunner {
 
 	/** Folds an connection event frame into the running turn. */
 	private onFrame(frame: RpcFrame): void {
+		if (frame.type === "commands_update") {
+			this.publishAgent();
+			return;
+		}
 		const turn = this.turn;
 		if (!turn || turn.status !== "running") return;
 

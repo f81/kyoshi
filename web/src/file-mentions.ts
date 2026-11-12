@@ -1,3 +1,4 @@
+import type { AgentCommand } from "@shared/types";
 import type { SourceFile } from "./api";
 
 export interface FileMention {
@@ -25,6 +26,34 @@ export function insertFileMention(text: string, mention: FileMention, path: stri
 		text: text.slice(0, mention.start) + inserted + after,
 		caret: mention.start + reference.length + 1,
 	};
+}
+
+/** A / at the very start of the draft opens the command picker while the caret is in the command name. */
+export function slashCommandAt(text: string, start: number, end = start): FileMention | null {
+	if (start !== end) return null;
+	const match = /^\/(\S*)$/.exec(text.slice(0, start));
+	if (!match) return null;
+	const suffix = /^\S*/.exec(text.slice(start))![0];
+	return { start: 0, end: start + suffix.length, query: match[1]! };
+}
+
+export function insertSlashCommand(text: string, mention: FileMention, name: string): { text: string; caret: number } {
+	const after = text.slice(mention.end);
+	const inserted = `/${name}` + (after.startsWith(" ") ? "" : " ");
+	return { text: inserted + after, caret: name.length + 2 };
+}
+
+/** Name prefixes first, then names containing the query; agent order within each. */
+export function matchingCommands(commands: AgentCommand[], query: string): AgentCommand[] {
+	const search = query.toLowerCase();
+	const prefix: AgentCommand[] = [];
+	const inner: AgentCommand[] = [];
+	for (const command of commands) {
+		const name = command.name.toLowerCase();
+		if (name.startsWith(search)) prefix.push(command);
+		else if (name.includes(search)) inner.push(command);
+	}
+	return [...prefix, ...inner];
 }
 
 /** Filename matches precede directory matches; subsequences support abbreviated paths. */

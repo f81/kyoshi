@@ -45,7 +45,7 @@ To set the agent from the terminal instead: `kyoshi init --agent "opencode acp"`
 | Command | Description |
 |---|---|
 | `kyoshi init [dir] [--agent "<command>"]` | Create `.kyoshi/` in `dir` (default: the current directory). Refuses `$HOME` and `/`. Safe to re-run; `--agent` sets or replaces the workspace's agent command. |
-| `kyoshi serve [--port N] [--open]` | Serve the workspace that contains the current directory. If the port is taken, the next 19 are tried. `--open` opens the browser. |
+| `kyoshi serve [--port N] [--open]` | Serve the workspace that contains the current directory. If the port is taken, the next 19 are tried, then any free port. `--open` opens the browser. |
 | `kyoshi help` | Show usage. |
 | `kyoshi --version` | Show the installed version. |
 

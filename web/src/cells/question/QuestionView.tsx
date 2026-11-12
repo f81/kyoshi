@@ -4,7 +4,7 @@
  * explanation and (for free) model answer disclosure. */
 import { useEffect, useMemo, useRef, useState } from "react";
 import katex from "katex";
-import type { Question, QuestionCell, QuestionResponse } from "@shared/cells/question";
+import { joinPartAnswers, partLabel, type Question, type QuestionCell, type QuestionResponse } from "@shared/cells/question";
 import MQ from "@shared/grading/mq.js";
 import { Markdown } from "../../md/Markdown";
 import { MentionPreviews, MentionText } from "../../components/SourceMentions";
@@ -149,86 +149,106 @@ function ShortBody({ cellId, q, response }: { cellId: string; q: Extract<Questio
 	);
 }
 
-function FreeBody({ cellId, q, response }: { cellId: string; q: Extract<Question, { type: "free" }>; response?: Extract<QuestionResponse, { type: "free" }> }) {
-	const { respond, modeSaving } = useNotebookActions();
-	const answered = response !== undefined;
-	const feedback = response?.feedback;
-	const [text, setText] = useState(response?.text ?? "");
-	const [previewText, setPreviewText] = useState(text);
+/** Auto-growing mono textarea with a debounced 150 ms Markdown preview, so
+ * LaTeX renders while typing. `Mod+Enter` calls `onSubmit`. */
+function FreeInput({ value, onChange, onSubmit, placeholder }: { value: string; onChange: (text: string) => void; onSubmit: () => void; placeholder: string }) {
+	const [previewText, setPreviewText] = useState(value);
 	const taRef = useRef<HTMLTextAreaElement>(null);
-	const [showModel, setShowModel] = useState(false);
 
-	// Debounced 150 ms live preview so LaTeX renders while typing.
 	useEffect(() => {
-		const t = window.setTimeout(() => setPreviewText(text), 150);
+		const t = window.setTimeout(() => setPreviewText(value), 150);
 		return () => window.clearTimeout(t);
-	}, [text]);
+	}, [value]);
 
-	const autogrow = () => {
+	useEffect(() => {
 		const ta = taRef.current;
 		if (ta) {
 			ta.style.height = "auto";
 			ta.style.height = `${ta.scrollHeight}px`;
 		}
-	};
-	useEffect(autogrow, [text]);
+	}, [value]);
 
 	return (
-		<div>
+		<>
 			<textarea
 				ref={taRef}
 				className="free-input"
 				rows={2}
-				value={text}
-				disabled={answered}
-				placeholder="Write your answer… ($…$ renders live)"
-				onChange={(e) => setText(e.target.value)}
+				value={value}
+				placeholder={placeholder}
+				onChange={(e) => onChange(e.target.value)}
 				onKeyDown={(e) => {
-					if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && text.trim() && !modeSaving) {
-						respond(cellId, { type: "free", text });
-					}
+					if ((e.metaKey || e.ctrlKey) && e.key === "Enter") onSubmit();
 				}}
 			/>
-			{!answered && previewText.trim() && (
+			{previewText.trim() && (
 				<div className="free-preview">
 					<div className="section-label">Preview</div>
 					<Markdown>{previewText}</Markdown>
 				</div>
 			)}
-			{answered ? (
-				<>
-					<div className="free-answer">
-						<div className="section-label">Your answer</div>
-						<Markdown>{response.text}</Markdown>
-					</div>
-					{!feedback ? (
-						<div className="cell-footer">Awaiting feedback…</div>
-					) : (
-						<>
-							<span className={`verdict-badge verdict-${feedback.verdict}`}>
-								{feedback.verdict === "correct" ? "Correct" : feedback.verdict === "partial" ? "Partially correct" : "Incorrect"}
-							</span>
-							<Explanation text={feedback.markdown} />
-						</>
-					)}
-					<button type="button" className="ghost-btn" onClick={() => setShowModel((v) => !v)}>
-						{showModel ? "Hide model answer" : "Show model answer"}
-					</button>
-					{showModel && (
-						<div className="model-answer">
-							<Markdown>{q.modelAnswer}</Markdown>
+		</>
+	);
+}
+
+function FreeBody({ cellId, q, response }: { cellId: string; q: Extract<Question, { type: "free" }>; response?: Extract<QuestionResponse, { type: "free" }> }) {
+	const { respond, modeSaving } = useNotebookActions();
+	const feedback = response?.feedback;
+	const [answers, setAnswers] = useState<string[]>(() => (q.parts ?? [""]).map(() => ""));
+	const [showModel, setShowModel] = useState(false);
+	const ready = answers.some((a) => a.trim()) && !modeSaving;
+	const submit = () => {
+		if (ready) respond(cellId, { type: "free", text: q.parts ? joinPartAnswers(q.parts, answers) : answers[0]! });
+	};
+	const setAnswer = (i: number) => (text: string) => setAnswers((prev) => prev.map((a, j) => (j === i ? text : a)));
+	const placeholder = "Write your answer… ($…$ renders live)";
+
+	if (!response) {
+		return (
+			<div>
+				{q.parts ? (
+					q.parts.map((part, i) => (
+						<div key={i} className="free-part">
+							<div className="free-part-prompt prose-k">
+								<span className="free-part-label">{partLabel(i)}</span>
+								<Markdown>{part}</Markdown>
+							</div>
+							<FreeInput value={answers[i]!} onChange={setAnswer(i)} onSubmit={submit} placeholder={placeholder} />
 						</div>
-					)}
-				</>
-			) : (
-				<button
-					type="button"
-					className="check-btn"
-					disabled={!text.trim() || modeSaving}
-					onClick={() => respond(cellId, { type: "free", text })}
-				>
+					))
+				) : (
+					<FreeInput value={answers[0]!} onChange={setAnswer(0)} onSubmit={submit} placeholder={placeholder} />
+				)}
+				<button type="button" className="check-btn" disabled={!ready} onClick={submit}>
 					{modeSaving ? "Saving mode…" : "Check"}
 				</button>
+			</div>
+		);
+	}
+
+	return (
+		<div>
+			<div className="free-answer">
+				<div className="section-label">Your answer</div>
+				<Markdown>{response.text}</Markdown>
+			</div>
+			{!feedback ? (
+				<div className="cell-footer">Awaiting feedback…</div>
+			) : (
+				<>
+					<span className={`verdict-badge verdict-${feedback.verdict}`}>
+						{feedback.verdict === "correct" ? "Correct" : feedback.verdict === "partial" ? "Partially correct" : "Incorrect"}
+					</span>
+					<Explanation text={feedback.markdown} />
+				</>
+			)}
+			<button type="button" className="ghost-btn" onClick={() => setShowModel((v) => !v)}>
+				{showModel ? "Hide model answer" : "Show model answer"}
+			</button>
+			{showModel && (
+				<div className="model-answer">
+					<Markdown>{q.modelAnswer}</Markdown>
+				</div>
 			)}
 		</div>
 	);

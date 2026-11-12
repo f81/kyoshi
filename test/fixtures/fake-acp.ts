@@ -402,6 +402,17 @@ const app = agent({ name: "fake-acp" })
 		};
 		sessions.set(session.sessionId, session);
 		await persist(session);
+		// Sent before the response, as some agents do, so the client does not know the id yet.
+		await context.client.notify(methods.client.session.update, {
+			sessionId: session.sessionId,
+			update: {
+				sessionUpdate: "available_commands_update",
+				availableCommands: [
+					{ name: "compact", description: "Compact the conversation", input: { hint: "[focus]" } },
+					{ name: "init", description: "Create AGENTS.md" },
+				],
+			},
+		});
 		return {
 			sessionId: session.sessionId,
 			configOptions: configOptions(session),

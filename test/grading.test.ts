@@ -92,6 +92,14 @@ describe("validateQuestion", () => {
 		}
 	});
 
+	test("free parts must be 2–6 non-empty strings", () => {
+		const free = { type: "free", prompt: "p", rubric: "r", modelAnswer: "m" };
+		expect(validateQuestion({ ...free, parts: ["Why?", "When?"] }).question).toEqual({ ...free, type: "free", parts: ["Why?", "When?"] });
+		for (const parts of [["only one"], ["a", " "], ["a", "b", "c", "d", "e", "f", "g"]]) {
+			expect(validateQuestion({ ...free, parts }).problems).toEqual(["parts, when given, must be 2–6 non-empty strings"]);
+		}
+	});
+
 	test("repairs doubly-escaped newlines in rendered text, keeping LaTeX and code", () => {
 		const { question } = validateQuestion({
 			type: "mcq",

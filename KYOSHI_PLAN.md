@@ -107,7 +107,7 @@ test/**                     # bun tests + fixtures
 - **CLI:** argv is parsed by hand, with no dependencies. Commands: `kyoshi init [dir] [--agent "<command>"]`, `kyoshi serve [--port N] [--open]`, `kyoshi help`, `kyoshi --version`. `init` rejects `--port`/`--open`; `serve` rejects `--agent`.
 - **`serve`:**
   - Start the web app without requiring any agent binary, or any agent being chosen. Agent startup is lazy and failures are shown in the UI, where the workspace agent remains editable.
-  - Port: `--port`, then `config.port`. If it is taken, try the next 19.
+  - Port: `--port`, then `config.port`. If it is taken, try the next 19, then any free port the OS assigns.
   - Print `Kyoshi serving <root> at <url>`.
   - `--open` runs `open` on darwin and `xdg-open` elsewhere.
 
@@ -128,7 +128,7 @@ export type Cell =
 export type Question =
   | { type: "mcq"; prompt: string; options: { text: string; correct: boolean }[]; explanation: string }
   | { type: "short"; prompt: string; answers: string[]; tolerance?: { abs: number } | { rel: number }; log?: "e" | "2" | "10"; explanation: string }
-  | { type: "free"; prompt: string; rubric: string; modelAnswer: string };
+  | { type: "free"; prompt: string; parts?: string[]; rubric: string; modelAnswer: string };
 export type QuestionResponse =
   | { type: "mcq"; selected: number[]; correct: boolean; at: string }
   | { type: "short"; input: string; correct: boolean; at: string }
@@ -245,7 +245,7 @@ Cell ordering, revisions, and legacy threading:
 `TOOL_DEFS`:
 1. **`pose_question`** (label `Pose question`)
    - Description: `Add a question cell to the notebook. The learner answers it in the UI; answers arrive in a later [kyoshi] message. While teaching, pose exactly one check after the step's explanation; a practice set may hold up to 5. Then end your turn.`
-   - Parameters (JSON Schema): `{type:"mcq"|"short"|"free" (required), prompt:string (required, markdown+LaTeX), options?:[{text:string, correct:boolean}], answers?:string[], tolerance?:{abs:number}|{rel:number}, log?:"e"|"2"|"10", explanation?:string, rubric?:string, modelAnswer?:string}`.
+   - Parameters (JSON Schema): `{type:"mcq"|"short"|"free" (required), prompt:string (required, markdown+LaTeX), options?:[{text:string, correct:boolean}], answers?:string[], tolerance?:{abs:number}|{rel:number}, log?:"e"|"2"|"10", explanation?:string, parts?:string[], rubric?:string, modelAnswer?:string}`.
    - Handler: run `validateQuestion`.
      - If there are problems, return `isError:true` with `Invalid question: <problems joined "; ">`.
      - Otherwise `await TurnRunner.addQuestion(question)`. For `mcq`, `addQuestion` first runs `verifyMcq`; a rejected or failed verification throws before any question cell exists. The tool returns `isError:true` with `Question not published: MCQ verification failed: <error>. Correct the entire question and try again, or use a short/free question.` Nothing is persisted or broadcast.
@@ -298,7 +298,7 @@ Structural validation (`validateQuestion`) cannot catch a key or explanation tha
   - Every type needs a non-empty `prompt`.
   - mcq: needs ≥2 options with non-empty text, ≥1 correct (`no option is marked correct`), and an `explanation`. Rejected when the shortest correct option is ≥1.25× and ≥12 characters longer than the longest wrong option (`the correct option is clearly the longest …`), so length is not a giveaway.
   - short: needs ≥1 answer, and each answer must satisfy `MQ.checkKey(a, log) === null`; otherwise report `answer "<a>": <err>`. Also needs an `explanation`.
-  - free: needs `rubric` and `modelAnswer`.
+  - free: needs `rubric` and `modelAnswer`. Optional `parts` must be 2–6 non-empty strings (`parts, when given, must be 2–6 non-empty strings`).
 - The server grades authoritatively. The client imports `MQ` only for the live preview.
 
 ### 8. Persistence and export (`src/server/store.ts`, `src/shared/outline.ts`)
@@ -317,7 +317,7 @@ Structural validation (`validateQuestion`) cannot catch a key or explanation tha
   - question → `## Q<n>`, then the prompt, then:
     - mcq: `- [x]`/`- [ ]` options and a `> [!explanation]` block.
     - short: `answer: <answers joined ", ">` and the explanation callout.
-    - free: `> [!example]- Model answer`.
+    - free: each part as `**(a)** <part>`, then `> [!example]- Model answer`.
     - If answered: `> [!note] Your answer` with a summary.
 - A thread renders after its root as a `> [!quote]- Thread` callout, with each line prefixed `> `.
 
@@ -465,7 +465,8 @@ Neither teaching mode requires agent-private subagents or a `task` tool. Noteboo
     - Once answered, show the verdict, the accepted keys, and the explanation.
   - **free:**
     - An auto-growing mono `textarea` (`Mod+Enter` submits), with a live `<Markdown>` preview below it, debounced 150 ms, so LaTeX in `$…$` renders while typing.
-    - Once answered, show the rendered answer, then `Awaiting feedback…` until `feedback` arrives, then the verdict badge and the feedback markdown, plus a `Show model answer` disclosure.
+    - With `parts`, one labelled sub-question (`(a)`, `(b)`, …) and its own textarea + preview per part. `Check` needs at least one non-empty part; the submitted `text` is `joinPartAnswers`: each part as `**(a)** <part>` followed by its answer (`_No answer._` when blank), so the response, export, and `[kyoshi]` answer message stay one Markdown text.
+    - Once answered, the inputs are replaced by the rendered answer, then `Awaiting feedback…` until `feedback` arrives, then the verdict badge and the feedback markdown, plus a `Show model answer` disclosure.
 - **`TensorView`** (`kind:"tensor"`, `{title, source, caption?}`): a "Graphical einops" (arXiv:2605.31485) tube diagram.
   - Language (`src/shared/tensor-diagram.ts`, shared with the tool validator): `axis` declarations (colour/label/desc) and one SSA statement per line: `input`, `map`/`softmax` (pointwise, optional `over` axis), `box` (tube-to-tube, e.g. a linear layer), `einsum … -> axes` (× then Σ over dropped axes), `mul`/`add` (broadcasting), `reduce`, `repeat`, `rearrange`, `cat`/`split` (pants/copants), `perm` (spectacles).
   - Layout (`src/shared/tensor-layout.ts`, browser-safe so the tool can size-check): columns by longest path, dummy segments for long edges, barycentric sweeps + isotonic regression for rows; a column gap widens with the steepest ribbon crossing it (capped) so fan-outs stay legible. Each axis is a nested band (outermost widest) with a coloured upper rim; ops morph the stack when axes appear or vanish. Unconsumed values are outputs on the right edge.
@@ -484,6 +485,7 @@ Neither teaching mode requires agent-private subagents or a `task` tool. Noteboo
 - Message field (plain-text contenteditable): Enter sends, Shift+Enter inserts a newline. Paste, drop and copy are plain text; copy/cut of a chip copies its `@"path"` reference. Undo/redo are handled by the field.
 - Type a standalone `@` to search the workspace's existing `/api/sources` list by filename or path (case-insensitive, including abbreviated paths). Show filenames with their directories so duplicates are distinguishable; report loading, empty, failed, and truncated lists. The picker renders below the empty-state composer and above the docked composer, with a bounded, independently scrolling result list.
 - Up/Down navigate; Enter or Tab inserts the selected file without submitting; Escape closes only the picker. Mouse selection retains input focus. Shift+Enter still inserts a newline; email addresses and completed references do not open the picker. The active row inverts (background `--strong`, text `--background`, filename at weight 600) so keyboard selection is unmistakable; forced-colors mode maps it to `Highlight`/`HighlightText`.
+- Slash commands: agents may advertise commands with ACP `available_commands_update` (during `session/new`/`session/load` or any time after; each update replaces the list). `AcpProcess` keeps the latest list, `AgentStatus.commands` exposes `{name, description, hint?}`, and each update re-broadcasts the `agent` event. A `/` at the very start of the draft, with the caret still in the command name, opens the same picker listing matching commands (name prefix, then name substring), with the input hint beside the name and the description below; Enter/Tab inserts `/name `, and Enter on an already fully typed name sends it. A leading `/` matching no command is ordinary text. Commands are not offered while revising a cell in place (the request is wrapped in edit instructions). Sending is ordinary `session/prompt` text: a message whose first token names an advertised command goes verbatim, and on a fresh session the teaching prompt and notebook context wait for the first non-command message. The prompt and the agent's reply appear as a normal prompt cell and lesson content.
 - Insert a JSON-quoted workspace-relative reference, e.g. `@"notes/Week 1.pdf"`, at the caret, preserving surrounding prose. The draft text keeps that reference verbatim, but the field shows it as an atomic filename chip (file icon + basename, full path in the tooltip; Backspace removes it whole; clicking previews the file). Typing or pasting a complete reference also becomes a chip. References are retained on failed sends and sent unchanged through the existing prompt/revision path; the agent reads the referenced local files with its own tools (no file upload or inline content duplication).
 - Completed references render as the same filename chip (`.mention-chip`): a keyboard-accessible link opening the existing side preview pane, including old notebook prompts/quotes, lesson Markdown and inline code, questions/answers/feedback, revision requests, activity/diagram labels, notebook titles/outline, and Markdown/raw-text source previews. The chip shows the decoded basename; the tooltip and href carry the full decoded workspace-relative path, including spaces, JSON escapes, Unicode, and literal `#`/`%` characters; incomplete/malformed references stay plain. A Markdown link whose label is exactly its own reference also renders as a chip; other authored labels keep their text.
 - Other editable inputs (answers, titles) keep their raw text and show deduplicated file chips alongside; syntax-highlighted/diagram blocks keep their source and expose chips beneath. Search exposes the selected result's file chips outside its listbox. Previewing never sends a draft, selects an answer, renames a notebook, or triggers the enclosing navigation action. Existing authored links retain their destinations, code-copy text stays unchanged, and sandboxed HTML/PDF/image documents retain their native preview behavior.

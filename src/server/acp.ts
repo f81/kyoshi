@@ -15,7 +15,7 @@ import {
 	RequestError,
 } from "@agentclientprotocol/sdk";
 import type * as acp from "@agentclientprotocol/sdk";
-import type { TeachingMode } from "../shared/types.ts";
+import type { AgentCommand, TeachingMode } from "../shared/types.ts";
 import type {
 	HostToolCall,
 	HostToolResult,
@@ -181,6 +181,7 @@ export class AcpProcess {
 	private configOptions: acp.SessionConfigOption[] = [];
 	private legacyModels = false;
 	private contextUsage: { tokens: number; contextWindow: number; percent: number } | null = null;
+	private commands: AgentCommand[] = [];
 	private sessionId: string | null = null;
 	private freshSession = true;
 	private starting: Promise<void> | null = null;
@@ -332,6 +333,7 @@ export class AcpProcess {
 					`kyoshi: could not load ACP session ${stored.sessionId} with "${this.options.command}": ${this.errorText(error)}. Starting a new session.`,
 				);
 				this.configOptions = [];
+				this.commands = [];
 				this.sessionId = null;
 			}
 		}
@@ -445,7 +447,10 @@ export class AcpProcess {
 		const sessionId = this.sessionId;
 		if (!sessionId) throw new Error("The ACP agent has no active session.");
 
-		const text = this.freshSession ? await this.firstPromptText(message) : message;
+		// An advertised slash command must reach the agent verbatim; the teaching prompt
+		// waits for the first ordinary message of a fresh session.
+		const command = this.isCommand(message);
+		const text = this.freshSession && !command ? await this.firstPromptText(message) : message;
 		if (this.abortBeforePrompt) {
 			this.abortBeforePrompt = false;
 			return { status: "aborted" };
@@ -458,7 +463,7 @@ export class AcpProcess {
 		this.promptActive = true;
 		this.toolCallsStarted.clear();
 		this.toolCallsEnded.clear();
-		this.freshSession = false;
+		if (!command) this.freshSession = false;
 
 		const request = this.conn.agent.request(methods.agent.session.prompt, {
 			sessionId,
@@ -489,6 +494,11 @@ export class AcpProcess {
 		}
 		if (control.cancelled) return { status: "aborted" };
 		return promptOutcomeFromStop(raced.response.stopReason);
+	}
+
+	private isCommand(message: string): boolean {
+		const name = /^\/(\S+)/.exec(message)?.[1];
+		return name !== undefined && this.commands.some((command) => command.name === name);
 	}
 
 	private async firstPromptText(message: string): Promise<string> {
@@ -564,6 +574,7 @@ Your notebook tools (\`pose_question\`, \`grade_response\`, \`show_tensor_diagra
 			...(thinking && thinking.type === "select" ? { thinkingLevel: thinking.currentValue } : {}),
 			...(fastValue === undefined ? {} : { fastModeEnabled: fastValue, fastModeActive: fastValue }),
 			...(this.contextUsage ? { contextUsage: this.contextUsage } : {}),
+			commands: this.commands,
 			capabilities: {
 				models: this.findConfig("model") !== undefined,
 				thinking: thinking !== undefined,
@@ -775,9 +786,20 @@ Your notebook tools (\`pose_question\`, \`grade_response\`, \`show_tensor_diagra
 	}
 
 	private onSessionUpdate(notification: acp.SessionNotification): void {
+		// Commands may arrive while a session is created or loaded, before its id is known.
+		const update = notification.update;
+		if (update.sessionUpdate === "available_commands_update") {
+			if (this.sessionId !== null && notification.sessionId !== this.sessionId) return;
+			this.commands = update.availableCommands.map((command) => ({
+				name: command.name,
+				description: command.description,
+				...(command.input?.hint ? { hint: command.input.hint } : {}),
+			}));
+			this.emit({ type: "commands_update" });
+			return;
+		}
 		if (this.loadingSession) return;
 		if (notification.sessionId !== this.sessionId) return;
-		const update = notification.update;
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk": {
 				if (!this.promptActive || update.content.type !== "text") return;

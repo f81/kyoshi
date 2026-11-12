@@ -25,11 +25,15 @@ export interface QuestionArgs {
 	tolerance?: { abs?: number } | { rel?: number };
 	log?: "e" | "2" | "10";
 	explanation?: string;
+	parts?: string[];
 	rubric?: string;
 	modelAnswer?: string;
 }
 
 const nonEmpty = (s: unknown): s is string => typeof s === "string" && s.trim().length > 0;
+
+/** Most sub-questions one free question may split into. */
+const MAX_PARTS = 6;
 
 /**
  * A correct option that is clearly longer than every distractor can be picked
@@ -78,6 +82,12 @@ export function validateQuestion(args: QuestionArgs): {
 	} else if (args.type === "free") {
 		if (!nonEmpty(args.rubric)) problems.push("rubric is required");
 		if (!nonEmpty(args.modelAnswer)) problems.push("modelAnswer is required");
+		if (args.parts !== undefined) {
+			const parts: unknown[] = Array.isArray(args.parts) ? args.parts : [];
+			if (parts.length < 2 || parts.length > MAX_PARTS || !parts.every(nonEmpty)) {
+				problems.push(`parts, when given, must be 2–${MAX_PARTS} non-empty strings`);
+			}
+		}
 	} else {
 		problems.push(`unknown question type ${String(args.type)}`);
 	}
@@ -111,6 +121,7 @@ export function validateQuestion(args: QuestionArgs): {
 				: {
 						type: "free",
 						prompt: args.prompt!,
+						...(args.parts !== undefined && { parts: args.parts }),
 						rubric: args.rubric!,
 						modelAnswer: args.modelAnswer!,
 					};

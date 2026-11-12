@@ -21,9 +21,24 @@ export type Question =
 	| {
 			type: "free";
 			prompt: string;
+			/** Sub-questions answered in separate fields; absent for a single answer. */
+			parts?: string[];
 			rubric: string;
 			modelAnswer: string;
 	  };
+
+/** `(a)`, `(b)`, … label of the free-question part at `index`. */
+export function partLabel(index: number): string {
+	return `(${String.fromCharCode(97 + index)})`;
+}
+
+/** One Markdown answer from per-part answers, each under its labelled part, so
+ * grading, export and the agent's answer message read a single text. */
+export function joinPartAnswers(parts: string[], answers: string[]): string {
+	return parts
+		.map((part, i) => `**${partLabel(i)}** ${part}\n\n${answers[i]?.trim() || "_No answer._"}`)
+		.join("\n\n");
+}
 
 export type QuestionResponse =
 	| { type: "mcq"; selected: number[]; correct: boolean; at: string }
@@ -51,6 +66,7 @@ export function repairQuestionText(q: Question): void {
 	} else if (q.type === "short") {
 		q.explanation = repairEscapedNewlines(q.explanation);
 	} else {
+		if (q.parts) q.parts = q.parts.map(repairEscapedNewlines);
 		q.rubric = repairEscapedNewlines(q.rubric);
 		q.modelAnswer = repairEscapedNewlines(q.modelAnswer);
 	}
@@ -94,6 +110,7 @@ export const questionModel: CellModel<QuestionCell> = {
 				``,
 			);
 		} else {
+			for (const [i, part] of (q.parts ?? []).entries()) lines.push(`**${partLabel(i)}** ${part}`, ``);
 			lines.push(...callout("example", "Model answer", q.modelAnswer.split("\n"), true), ``);
 		}
 		if (cell.response) {

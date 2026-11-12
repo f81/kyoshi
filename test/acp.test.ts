@@ -193,6 +193,29 @@ describe("ACP prompts", () => {
 		}
 	});
 
+	test("exposes advertised commands and sends them verbatim before the teaching prompt", async () => {
+		const { root, sessionDir } = await workspace();
+		const proc = make(root, sessionDir, { getContext: () => JSON.stringify({ id: "nb_test", cells: [] }) });
+		try {
+			await proc.start();
+			expect((await proc.getState()).commands).toEqual([
+				{ name: "compact", description: "Compact the conversation", hint: "[focus]" },
+				{ name: "init", description: "Create AGENTS.md" },
+			]);
+			await proc.prompt("/compact vectors");
+			await proc.prompt("/unknown thing");
+			const { sessionId } = await readRecord(sessionDir);
+			const stored = JSON.parse(
+				await readFile(path.join(root, ".kyoshi", "fake-acp", `${sessionId}.json`), "utf8"),
+			) as { turns: { prompt: string }[] };
+			expect(stored.turns[0]!.prompt).toBe("/compact vectors");
+			// Unadvertised slash text is an ordinary first message and carries the teaching prompt.
+			expect(stored.turns[1]!.prompt).toContain("# Learner request\n\n/unknown thing");
+		} finally {
+			await proc.close();
+		}
+	});
+
 	test("falls back to a new session and reports a failed load", async () => {
 		const { root, sessionDir } = await workspace();
 		const first = make(root, sessionDir);

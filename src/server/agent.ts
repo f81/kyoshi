@@ -1,3 +1,5 @@
+import type { AgentCommand } from "../shared/types.ts";
+
 /** Transport-independent events consumed by the notebook turn runner. */
 export type RpcHostToolDefinition = {
 	name: string;
@@ -21,5 +23,6 @@ export type RpcAgentState = {
 	fastModeEnabled?: boolean;
 	fastModeActive?: boolean;
 	contextUsage?: { tokens: number; contextWindow: number; percent: number };
+	commands?: AgentCommand[];
 	capabilities?: { models: boolean; thinking: boolean; fast: boolean };
 };

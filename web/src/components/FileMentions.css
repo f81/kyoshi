@@ -112,6 +112,15 @@
 	color: var(--mut);
 }
 
+.slash-command-hint {
+	font-weight: 400;
+	color: var(--mut);
+}
+.file-mention-option[aria-selected="true"] .slash-command-hint {
+	color: inherit;
+	opacity: 0.7;
+}
+
 .file-mentions-status {
 	padding: 0.5rem 0.875rem;
 	border-top: 1px solid var(--line);

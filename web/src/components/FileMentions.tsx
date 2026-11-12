@@ -1,11 +1,14 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
-import { FileText } from "lucide-react";
+import { FileText, SquareSlash } from "lucide-react";
+import type { AgentCommand } from "@shared/types";
 import { listSources, type SourceList } from "../api";
-import { fileMentionAt, insertFileMention, matchingFiles } from "../file-mentions";
+import { fileMentionAt, insertFileMention, insertSlashCommand, matchingCommands, matchingFiles, slashCommandAt } from "../file-mentions";
 import type { MentionInputHandle } from "./MentionInput";
 import "./FileMentions.css";
 
-export function useFileMentions(text: string, inputRef: RefObject<MentionInputHandle | null>) {
+/** The composer's completion menu: `@` picks a workspace file anywhere; `/` at the start of the
+ * draft picks one of the agent's advertised `commands` (pass none to disable it). */
+export function useFileMentions(text: string, inputRef: RefObject<MentionInputHandle | null>, commands: AgentCommand[]) {
 	const id = useId();
 	const listRef = useRef<HTMLDivElement>(null);
 	const [selection, setSelection] = useState({ start: 0, end: 0 });
@@ -16,19 +19,28 @@ export function useFileMentions(text: string, inputRef: RefObject<MentionInputHa
 	const [error, setError] = useState(false);
 	const [attempt, setAttempt] = useState(0);
 	const [active, setActive] = useState(0);
-	const mention = fileMentionAt(text, selection.start, selection.end);
+	const slash = commands.length > 0 ? slashCommandAt(text, selection.start, selection.end) : null;
+	const mention = slash ?? fileMentionAt(text, selection.start, selection.end);
+	const commandQuery = slash?.query ?? null;
+	const commandMatches = useMemo(
+		() => (commandQuery === null ? [] : matchingCommands(commands, commandQuery)),
+		[commands, commandQuery],
+	);
 	const context = JSON.stringify([text, selection.start, selection.end]);
-	const open = focused && mention !== null && dismissed !== context;
+	// A leading / that names no command is ordinary text (a path, say), so no empty command menu.
+	const open = focused && mention !== null && dismissed !== context && (slash === null || commandMatches.length > 0);
+	const filesOpen = open && slash === null;
 	const query = mention?.query ?? "";
-	const matches = useMemo(() => matchingFiles(sources?.files ?? [], query), [sources, query]);
+	const matches = useMemo(() => (filesOpen ? matchingFiles(sources?.files ?? [], query) : []), [filesOpen, sources, query]);
 	const visible = matches.slice(0, 50);
-	const selected = Math.min(active, Math.max(0, visible.length - 1));
-	const canChoose = !loading && !error && visible.length > 0;
+	const count = slash ? commandMatches.length : visible.length;
+	const selected = Math.min(active, Math.max(0, count - 1));
+	const canChoose = slash ? count > 0 : !loading && !error && count > 0;
 
 	useEffect(() => { setDismissed(null); }, [text, selection.start, selection.end]);
 
 	useEffect(() => {
-		if (!open) return;
+		if (!filesOpen) return;
 		let alive = true;
 		setLoading(true);
 		setError(false);
@@ -40,7 +52,7 @@ export function useFileMentions(text: string, inputRef: RefObject<MentionInputHa
 			if (alive) setLoading(false);
 		});
 		return () => { alive = false; };
-	}, [open, attempt]);
+	}, [filesOpen, attempt]);
 
 	useLayoutEffect(() => { setActive(0); }, [query, open]);
 	useLayoutEffect(() => {
@@ -57,10 +69,12 @@ export function useFileMentions(text: string, inputRef: RefObject<MentionInputHa
 	const syncSelection = (start: number, end: number) => {
 		setSelection((old) => old.start === start && old.end === end ? old : { start, end });
 	};
-	const choose = (path: string) => {
+	const choose = (index: number) => {
 		const input = inputRef.current;
 		if (!mention || !input) return;
-		const next = insertFileMention(text, mention, path);
+		const next = slash
+			? insertSlashCommand(text, slash, commandMatches[index]!.name)
+			: insertFileMention(text, mention, visible[index]!.path);
 		setDismissed(context);
 		input.focus({ preventScroll: true });
 		input.edit(next.text, next.caret);
@@ -75,12 +89,14 @@ export function useFileMentions(text: string, inputRef: RefObject<MentionInputHa
 		}
 		if (event.key === "ArrowDown" || event.key === "ArrowUp") {
 			event.preventDefault();
-			if (canChoose) setActive((selected + (event.key === "ArrowDown" ? 1 : -1) + visible.length) % visible.length);
+			if (canChoose) setActive((selected + (event.key === "ArrowDown" ? 1 : -1) + count) % count);
 			return true;
 		}
+		// Enter on a fully typed command sends it; Tab still completes.
+		if (event.key === "Enter" && slash && commandMatches[selected]?.name === slash.query) return false;
 		if (event.key === "Enter" || (event.key === "Tab" && canChoose)) {
 			event.preventDefault();
-			if (canChoose) choose(visible[selected]!.path);
+			if (canChoose) choose(selected);
 			return true;
 		}
 		return false;
@@ -100,18 +116,35 @@ export function useFileMentions(text: string, inputRef: RefObject<MentionInputHa
 			onFocus: () => setFocused(true),
 			onBlur: () => setFocused(false),
 		},
-		menu: open && (
+		menu: open && (slash ? (
+			<div className="file-mentions" onMouseDown={(event) => event.preventDefault()}>
+				<div className="file-mentions-heading"><span>Agent commands</span><span>↑↓ choose · Enter / Tab insert · Esc close</span></div>
+				<div id={id} role="listbox" aria-label="Agent commands" className="file-mentions-list" ref={listRef}>
+					{commandMatches.map((command, index) => (
+						<div key={command.name} id={`${id}-${index}`} role="option" aria-selected={index === selected}
+							className="file-mention-option" title={command.description} onMouseEnter={() => setActive(index)} onClick={() => choose(index)}>
+							<SquareSlash size={16} aria-hidden="true" />
+							<span className="file-mention-label"><span className="file-mention-name">/{command.name}
+								{command.hint && <span className="slash-command-hint"> {command.hint}</span>}</span>
+								{command.description && <span className="file-mention-directory">{command.description}</span>}
+							</span>
+						</div>
+					))}
+				</div>
+				<div className="file-mentions-status" role="status">{commandMatches.length} {commandMatches.length === 1 ? "command" : "commands"} · Sent to the agent as typed</div>
+			</div>
+		) : (
 			<div className="file-mentions" onMouseDown={(event) => event.preventDefault()}>
 				<div className="file-mentions-heading"><span>Workspace files</span><span>↑↓ choose · Enter / Tab insert · Esc close</span></div>
 				<div id={id} role="listbox" aria-label="Workspace files" aria-busy={loading} className="file-mentions-list" ref={listRef}>
 					{canChoose && visible.map((file, index) => {
-						const slash = file.path.lastIndexOf("/");
+						const cut = file.path.lastIndexOf("/");
 						return (
 							<div key={file.path} id={`${id}-${index}`} role="option" aria-selected={index === selected}
-								className="file-mention-option" title={file.path} onMouseEnter={() => setActive(index)} onClick={() => choose(file.path)}>
+								className="file-mention-option" title={file.path} onMouseEnter={() => setActive(index)} onClick={() => choose(index)}>
 								<FileText size={16} aria-hidden="true" />
-								<span className="file-mention-label"><span className="file-mention-name">{file.path.slice(slash + 1)}</span>
-									{slash !== -1 && <span className="file-mention-directory">{file.path.slice(0, slash + 1)}</span>}
+								<span className="file-mention-label"><span className="file-mention-name">{file.path.slice(cut + 1)}</span>
+									{cut !== -1 && <span className="file-mention-directory">{file.path.slice(0, cut + 1)}</span>}
 								</span>
 							</div>
 						);
@@ -122,6 +155,6 @@ export function useFileMentions(text: string, inputRef: RefObject<MentionInputHa
 					: !matches.length ? <div className="file-mentions-status" role="status">{sources?.files.length ? "No matching files." : "No workspace files found."}</div>
 					: <div className="file-mentions-status" role="status">{matches.length > visible.length ? `Showing ${visible.length} of ${matches.length} matches. Keep typing to narrow the list.` : `${matches.length} ${matches.length === 1 ? "file" : "files"}`} · References files in this workspace{sources?.truncated ? " · File list limited to the first 5,000 files" : ""}</div>}
 			</div>
-		),
+		)),
 	};
 }

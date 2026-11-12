@@ -79,25 +79,24 @@ async function cmdServe(flags: Map<string, string>): Promise<void> {
 		return ws.config.port;
 	})();
 
+	// Try the preferred port and the next 19, then let the OS pick any free one.
+	const candidates = Array.from({ length: 20 }, (_, i) => basePort + i).filter((p) => p <= 65535);
+	candidates.push(0);
 	let server: KyoshiServer | undefined;
-	let portUsed = 0;
-	for (let offset = 0; offset < 20; offset++) {
+	for (const port of candidates) {
 		try {
-			server = await startServer({
-				root: ws.root,
-				kyoshiDir: ws.kyoshiDir,
-				config: { ...ws.config, port: basePort + offset },
-			});
-			portUsed = server.port;
+			server = await startServer({ root: ws.root, kyoshiDir: ws.kyoshiDir, config: { ...ws.config, port } });
 			break;
 		} catch (err) {
-			const msg = String(err);
-			if (!msg.includes("EADDRINUSE") && !msg.includes("Address already in use")) throw err;
+			// Bun's message is "Failed to start server. Is port N in use?"; the code is the reliable signal.
+			const inUse = err instanceof Error && "code" in err && err.code === "EADDRINUSE";
+			if (!inUse) throw err;
 		}
 	}
-	if (!server) fail(`No free port found in ${basePort}-${basePort + 19}`);
+	if (!server) fail("No free port found");
+	if (server.port !== basePort) console.log(`Port ${basePort} is in use; using ${server.port}`);
 
-	const url = `http://127.0.0.1:${portUsed}`;
+	const url = `http://127.0.0.1:${server.port}`;
 	const lock = await acquireLock(ws.kyoshiDir, url);
 	if (!lock.ok) {
 		server.shutdown();

@@ -40,6 +40,12 @@ const POSE_QUESTION_PARAMETERS = {
 			description: "short only: logarithm base for log() in keys.",
 		},
 		explanation: { type: "string", description: "mcq/short: shown after answering." },
+		parts: {
+			type: "array",
+			items: { type: "string" },
+			description:
+				"free only, optional: 2–6 sub-questions (Markdown), each answered in its own input field and labelled (a), (b), …. Use when one check asks for several distinct points; keep the shared setup in prompt and do not repeat the parts there.",
+		},
 		rubric: { type: "string", description: "free only: grading rubric." },
 		modelAnswer: { type: "string", description: "free only: model answer." },
 	},

@@ -43,6 +43,14 @@ export interface AgentModel extends AgentModelRef {
 	efforts: string[];
 }
 
+/** A slash command the connected agent advertises; sent as `/name input` prompt text. */
+export interface AgentCommand {
+	name: string;
+	description: string;
+	/** Placeholder for the text typed after the name, when the command takes input. */
+	hint?: string;
+}
+
 /** Live state for a notebook's connected agent. */
 export interface AgentStatus {
 	/** Controls supported by the connected agent. */
@@ -54,6 +62,8 @@ export interface AgentStatus {
 	thinkingLevels: string[];
 	fast: { enabled: boolean; active: boolean };
 	context: { tokens: number; window: number; percent: number } | null;
+	/** Slash commands the agent currently advertises; empty when it advertises none. */
+	commands: AgentCommand[];
 	prefs: AgentPrefs;
 	defaults: AgentDefaults;
 }

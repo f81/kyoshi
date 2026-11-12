@@ -171,6 +171,34 @@
 	padding: 0.625rem 0.875rem;
 	font-size: 14.5px;
 }
+.free-part + .free-part {
+	margin-top: 1.25rem;
+}
+.free-part-prompt {
+	display: flex;
+	gap: 0.5rem;
+	align-items: baseline;
+	margin-top: 0.75rem;
+	color: var(--body-text);
+}
+.free-part-prompt > :last-child {
+	min-width: 0;
+	flex: 1;
+}
+.free-part-prompt > :last-child > :first-child {
+	margin-top: 0;
+}
+.free-part-prompt > :last-child > :last-child {
+	margin-bottom: 0;
+}
+.free-part-label {
+	font-weight: 600;
+	color: var(--strong);
+	font-variant-numeric: tabular-nums;
+}
+.free-part .free-input {
+	margin-top: 0.5rem;
+}
 .model-answer {
 	margin-top: 0.625rem;
 	border-left: 2px solid var(--line);

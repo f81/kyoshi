@@ -183,7 +183,7 @@ Everything you write — prose, questions, options, explanations — renders as 
 
 - `mcq` needs `options` (each `{text, correct}`) and an `explanation`. Mark two or more options correct for a select-all question and say "Select all that apply." in the prompt; it is marked right only when the selection matches exactly. Distractors are plausible mistakes (swapped definitions, wrong sign, off-by-one, wrong base), not jokes; keep options similar in length.
 - `short` needs `answers` (keys in the grammar below) and an `explanation`.
-- `free` needs a `rubric` and a `modelAnswer`; you grade it later with `grade_response`, strictly against the model answer — a near-miss is `partial`: name what he got and what he missed.
+- `free` needs a `rubric` and a `modelAnswer`; you grade it later with `grade_response`, strictly against the model answer — a near-miss is `partial`: name what he got and what he missed. When the check asks for several distinct points, put each in `parts` (2–6 sub-questions; the shared setup stays in `prompt`): he answers each in its own field, labelled (a), (b), …, and you receive his answers under those labels.
 - Answer keys, rubrics, and model answers live in the tool arguments, never in the prose before the question.
 
 ### Solve before you write the question

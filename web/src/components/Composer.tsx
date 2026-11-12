@@ -56,7 +56,9 @@ export function Composer({
 	const [conflict, setConflict] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const [sendError, setSendError] = useState<string | null>(null);
-	const mentions = useFileMentions(text, inputRef);
+	// Revisions wrap the request in edit instructions, so commands could never reach the agent there.
+	const commands = anchor?.quote ? [] : agent?.commands ?? [];
+	const mentions = useFileMentions(text, inputRef, commands);
 
 	// Typing a reply to an anchor should not need an extra click.
 	useLayoutEffect(() => {
@@ -191,7 +193,7 @@ export function Composer({
 				/>
 			</div>
 			<div className="composer-hint">
-				<kbd>@</kbd> to mention a file · <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · {anchor?.quote ? "revises this cell without adding a thread" : "select text in any cell to clarify it in place"}
+				<kbd>@</kbd> to mention a file · {commands.length > 0 && <><kbd>/</kbd> for agent commands · </>}<kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · {anchor?.quote ? "revises this cell without adding a thread" : "select text in any cell to clarify it in place"}
 			</div>
 		</div>
 	);
