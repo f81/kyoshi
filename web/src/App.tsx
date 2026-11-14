@@ -3,6 +3,7 @@
  * composer (inline in the empty state, docked otherwise) and a coordinated
  * file preview pane. Selection inside a cell offers "Ask about this". */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { QuestionAnswer } from "@shared/cells/question";
 import type { Cell, CellId, Turn } from "@shared/types";
 import { extractOutline } from "@shared/outline";
 import { createNotebook, getWorkspaceSettings, listSources, listWorkspace, patchNotebook, postResponse, type WorkspaceInfo } from "./api";
@@ -309,11 +310,9 @@ export function App() {
 				if (!cell) return;
 				setAnchor({ parentId: rootIdOf(cell, byId), quote: { cellId, text } });
 			},
-			respond: (cellId: string, response:
-				| { type: "mcq"; selected: number[] }
-				| { type: "short"; input: string }
-				| { type: "free"; text: string }) => {
-				if (!id || (modeSaving && response.type === "free")) return;
+			respond: (cellId: string, response: QuestionAnswer) => {
+				const written = response.type === "free" || (response.type === "parts" && response.answers.some((a) => a.type === "free"));
+				if (!id || (modeSaving && written)) return;
 				postResponse(id, cellId, response)
 					.then(upsertCell)
 					.catch(() => {});

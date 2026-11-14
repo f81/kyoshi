@@ -1,4 +1,4 @@
-/* Practice question cell: mcq options, short input, free textarea, verdicts. */
+/* Practice question cell: mcq options, short input, free textarea, parts, verdicts. */
 .question-cell {
 	padding: 1rem 1.125rem 1.125rem;
 	border: 1px solid var(--line);
@@ -171,33 +171,51 @@
 	padding: 0.625rem 0.875rem;
 	font-size: 14.5px;
 }
-.free-part + .free-part {
+.question-part + .question-part {
 	margin-top: 1.25rem;
 }
-.free-part-prompt {
+.question-part-prompt {
 	display: flex;
 	gap: 0.5rem;
 	align-items: baseline;
 	margin-top: 0.75rem;
 	color: var(--body-text);
 }
-.free-part-prompt > :last-child {
+.question-part-prompt > :last-child {
 	min-width: 0;
 	flex: 1;
 }
-.free-part-prompt > :last-child > :first-child {
+.question-part-prompt > :last-child > :first-child {
 	margin-top: 0;
 }
-.free-part-prompt > :last-child > :last-child {
+.question-part-prompt > :last-child > :last-child {
 	margin-bottom: 0;
 }
-.free-part-label {
+.question-part-label {
 	font-weight: 600;
 	color: var(--strong);
 	font-variant-numeric: tabular-nums;
 }
-.free-part .free-input {
+.question-part .free-input {
 	margin-top: 0.5rem;
+}
+.question-parts-check {
+	display: flex;
+	align-items: baseline;
+	gap: 0.75rem;
+	margin-top: 1rem;
+}
+.question-parts-blank {
+	font-size: 12px;
+	color: var(--mut);
+}
+.question-parts-total {
+	margin-top: 1.125rem;
+	border-top: 1px solid var(--line);
+}
+.question-blank {
+	color: var(--mut);
+	font-style: italic;
 }
 .model-answer {
 	margin-top: 0.625rem;

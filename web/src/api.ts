@@ -1,5 +1,6 @@
 /** Typed fetch helpers for the plan step 9 routes. All same-origin under
  * /api; non-2xx responses throw { status, error } parsed from { error }. */
+import type { QuestionAnswer } from "@shared/cells/question";
 import type { AgentModel, AgentModelRef, AgentStatus, Cell, Notebook, NotebookMeta } from "@shared/types";
 import type { RegistryAgent, WorkspaceSettings } from "@shared/workspace-agent";
 
@@ -98,7 +99,7 @@ export function postAbort(id: string): Promise<void> {
 export function postResponse(
 	nbId: string,
 	cellId: string,
-	response: { type: "mcq"; selected: number[] } | { type: "short"; input: string } | { type: "free"; text: string },
+	response: QuestionAnswer,
 ): Promise<Cell> {
 	return request<Cell>(`/api/notebooks/${nbId}/cells/${cellId}/response`, {
 		method: "POST",

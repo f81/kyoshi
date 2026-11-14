@@ -818,6 +818,53 @@ describe("TurnRunner", () => {
 		}
 	});
 
+	test("a parts check verifies each mcq part after its setup, grades picks, and leaves written parts to grade_response", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const check = {
+			type: "parts",
+			prompt: "Pipeline: tokenizer, IDF, LogisticRegression.",
+			parts: [
+				{ type: "mcq", prompt: "Which stages learn during `fit`?", options: [{ text: "tokenizer", correct: false }, { text: "IDF", correct: true }, { text: "LogisticRegression", correct: true }], explanation: "Both fit to data." },
+				{ type: "free", prompt: "Why can the fitted pipeline transform test data?" },
+			],
+			rubric: "(b) every fitted stage is a Transformer",
+			modelAnswer: "(b) fit replaced each Estimator by its model.",
+		};
+		const verified: string[] = [];
+		let reject = true;
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store, async (q) => {
+			verified.push(q.prompt);
+			return reject ? { ok: false, error: "IDF does not learn." } : { ok: true };
+		});
+		await runner.startPrompt({ text: "Check me" });
+		const rejected = await runHostTool({ toolName: "pose_question", arguments: check }, runner);
+		expect(rejected.isError).toBe(true);
+		expect(rejected.text).toContain("MCQ verification failed: part (a): IDF does not learn.");
+		expect(notebook.cells.some((cell) => cell.kind === "question")).toBe(false);
+		reject = false;
+		expect((await runHostTool({ toolName: "pose_question", arguments: check }, runner)).isError).not.toBe(true);
+		expect(verified).toEqual(Array(2).fill("Pipeline: tokenizer, IDF, LogisticRegression.\n\nWhich stages learn during `fit`?"));
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+
+		const question = notebook.cells.find((cell) => cell.kind === "question")!;
+		box.connection!.prepareTurn([{ type: "prompt_result", status: "completed" }]);
+		await runner.answer(question.id, { type: "parts", answers: [{ type: "mcq", selected: [1, 2] }, { type: "free", text: "Every stage is a Transformer." }] });
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+		expect(question.kind === "question" && question.response).toMatchObject({ type: "parts", answers: [{ correct: true }, { text: "Every stage is a Transformer." }] });
+		const message = box.connection!.messages.at(-1)!;
+		expect(message).toContain(`Cell ${question.id} (parts): "Pipeline: tokenizer, IDF, LogisticRegression."`);
+		expect(message).toContain(`   (a) mcq: "Which stages learn during \`fit\`?" — chose: "IDF | LogisticRegression" — correct`);
+		expect(message).toContain(`   (b) free: "Why can the fitted pipeline transform test data?" — wrote:\n      Every stage is a Transformer.`);
+		expect(message).toContain("Grade the written parts with grade_response");
+		expect(runner.recordFeedback(question.id, "correct", "Right.")).toEqual({ ok: true });
+
+		await expect(runner.answer(question.id, { type: "parts", answers: [] })).rejects.toMatchObject({ status: 409 });
+	});
+
 	test("answers left waiting by the old whole-set rule are reported when the learner answers again", async () => {
 		const kyoshiDir = await tempDir();
 		const store = new NotebookStore(kyoshiDir);

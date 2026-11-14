@@ -1,7 +1,16 @@
 /** Turn runner: folds agent events into notebook cells and coordinates learner turns. */
 import path from "node:path";
-import { gradeMcq, gradeShort } from "../shared/grading/index.ts";
-import type { Question, QuestionCell, QuestionResponse } from "../shared/cells/question.ts";
+import { gradeAnswer } from "../shared/grading/index.ts";
+import {
+	hasWrittenPart,
+	mcqItems,
+	partLabel,
+	type PartResponse,
+	type Question,
+	type QuestionAnswer,
+	type QuestionCell,
+	type QuestionPart,
+} from "../shared/cells/question.ts";
 import { repairEscapedNewlines } from "../shared/cells/markdown.ts";
 import type { TensorCell } from "../shared/cells/tensor.ts";
 import {
@@ -25,7 +34,7 @@ import { AGENT_NOT_CONFIGURED } from "../shared/workspace-agent.ts";
 import type { HostToolCall, HostToolResult, PromptOutcome, RpcAgentState, RpcFrame, RpcModel } from "./agent.ts";
 import { TOOL_DEFS, runHostTool } from "./tools.ts";
 import { normalizeNotebook, type NotebookStore } from "./store.ts";
-import { verifyMcq, type McqVerification } from "./mcq-verifier.ts";
+import { verifyMcq } from "./mcq-verifier.ts";
 
 export class TurnError extends Error {
 	constructor(
@@ -91,6 +100,22 @@ function toolLabel(tool: string, args: Record<string, unknown>): string {
 
 function truncate(s: string, n: number): string {
 	return s.length <= n ? s : s.slice(0, n);
+}
+
+/** `"<prompt>" — <what the learner gave>` for one answered item; written text follows on its own lines. */
+function describeAnswer(item: QuestionPart, r: PartResponse): string[] {
+	if (item.type === "mcq" && r.type === "mcq") {
+		const chose = r.selected.map((idx) => item.options[idx]?.text ?? "").filter((t) => t !== "").join(" | ");
+		const correct = item.options.filter((o) => o.correct).map((o) => o.text).join(" | ");
+		const given = chose ? `chose: "${chose}"` : "left blank";
+		return [`"${truncate(item.prompt, 200)}" — ${given} — ${r.correct ? "correct" : "incorrect"}; correct: "${correct}"`];
+	}
+	if (item.type === "short" && r.type === "short") {
+		const given = r.input.trim() ? `answered: \`${r.input}\`` : "left blank";
+		return [`"${item.prompt}" — ${given} — ${r.correct ? "correct" : "incorrect"}; key: ${item.answers.join(", ")}`];
+	}
+	if (r.type === "free") return r.text.trim() ? [`"${item.prompt}" — wrote:`, ...r.text.split("\n")] : [`"${item.prompt}" — left blank`];
+	return [];
 }
 
 function titleFromText(text: string): string {
@@ -689,9 +714,7 @@ export class TurnRunner {
 		try {
 			if (turn.status === "completed" && revision) {
 				const target = this.notebook.cells.find((cell) => cell.id === edit.cellId);
-				if (target?.kind === "question" && target.question.type === "mcq") {
-					await this.verifyQuestion({ ...target.question, prompt: revision.source });
-				}
+				if (target?.kind === "question") await this.verifyQuestion({ ...target.question, prompt: revision.source });
 				if (revision.aborted) throw new Error("Revision cancelled during verification");
 				const commit = this.saveChain.then(async () => {
 					const index = this.notebook.cells.findIndex((c) => c.id === edit.cellId);
@@ -754,7 +777,7 @@ export class TurnRunner {
 
 	async answer(
 		cellId: CellId,
-		payload: { type: "mcq"; selected: number[] } | { type: "short"; input: string } | { type: "free"; text: string },
+		payload: QuestionAnswer,
 	): Promise<Cell> {
 		// A mode update owns the idle session until its durable commit (or rollback).
 		while (this.modeChange) await this.modeChange.catch(() => {});
@@ -762,25 +785,8 @@ export class TurnRunner {
 		if (!cell) throw new TurnError(404, `unknown cell ${cellId}`);
 		if (cell.kind !== "question") throw new TurnError(404, "not a question");
 		if (cell.response) throw new TurnError(409, "already_answered");
-		if (cell.question.type !== payload.type) throw new TurnError(400, "payload type does not match question");
-
-		const at = new Date().toISOString();
-		let response: QuestionResponse;
-		if (payload.type === "mcq") {
-			if (cell.question.type !== "mcq") throw new TurnError(400, "payload type does not match question");
-			response = { type: "mcq", selected: payload.selected, correct: gradeMcq(cell.question, payload.selected), at };
-		} else if (payload.type === "short") {
-			if (cell.question.type !== "short") throw new TurnError(400, "payload type does not match question");
-			response = {
-				type: "short",
-				input: payload.input,
-				correct: gradeShort(cellId, cell.question, payload.input),
-				at,
-			};
-		} else {
-			if (cell.question.type !== "free") throw new TurnError(400, "payload type does not match question");
-			response = { type: "free", text: payload.text, at };
-		}
+		const response = gradeAnswer(cellId, cell.question, payload, new Date().toISOString());
+		if (!response) throw new TurnError(400, "payload does not match question");
 		cell.response = response;
 
 		this.pendingAnswers++;
@@ -823,24 +829,19 @@ export class TurnRunner {
 		const q = cell.question;
 		const r = cell.response!;
 		const lines: string[] = ["[kyoshi] The learner answered a question."];
-		if (q.type === "mcq" && r.type === "mcq") {
-			const chose = r.selected.map((idx) => q.options[idx]?.text ?? "").filter((t) => t !== "").join(" | ");
-			const correct = q.options.filter((o) => o.correct).map((o) => o.text).join(" | ");
-			lines.push(
-				`Cell ${cell.id} (mcq): "${truncate(q.prompt, 200)}" — chose: "${chose}" — ${
-					r.correct ? "correct" : "incorrect"
-				}; correct: "${correct}"`,
-			);
-		} else if (q.type === "short" && r.type === "short") {
-			lines.push(
-				`Cell ${cell.id} (short): "${q.prompt}" — answered: \`${r.input}\` — ${
-					r.correct ? "correct" : "incorrect"
-				}; key: ${q.answers.join(", ")}`,
-			);
-		} else if (q.type === "free" && r.type === "free") {
-			lines.push(`Cell ${cell.id} (free): "${q.prompt}" — wrote:`);
-			for (const line of r.text.split("\n")) lines.push(`   ${line}`);
-			lines.push(`   → Grade this with grade_response before writing feedback.`);
+		if (q.type === "parts" && r.type === "parts") {
+			lines.push(`Cell ${cell.id} (parts): "${q.prompt}"`);
+			for (const [i, part] of q.parts.entries()) {
+				const [head, ...rest] = describeAnswer(part, r.answers[i]!);
+				lines.push(`   ${partLabel(i)} ${part.type}: ${head}`, ...rest.map((line) => `      ${line}`));
+			}
+			if (hasWrittenPart(q)) {
+				lines.push("   → Grade the written parts with grade_response before writing feedback: one verdict for the whole check, counting the parts graded above.");
+			}
+		} else if (q.type !== "parts" && r.type !== "parts") {
+			const [head, ...rest] = describeAnswer(q, r);
+			lines.push(`Cell ${cell.id} (${q.type}): ${head}`, ...rest.map((line) => `   ${line}`));
+			if (q.type === "free") lines.push(`   → Grade this with grade_response before writing feedback.`);
 		}
 
 		// Where the reply lands decides what it may do: within an open set it is feedback only;
@@ -973,19 +974,26 @@ export class TurnRunner {
 		return cell;
 	}
 
-	async verifyQuestion(q: Extract<Question, { type: "mcq" }>): Promise<void> {
+	/** Runs the blind verifier on every multiple-choice item the question publishes,
+	 * in parallel; the first rejection cancels the rest and fails the question. */
+	async verifyQuestion(q: Question): Promise<void> {
+		const items = mcqItems(q);
+		if (items.length === 0) return;
 		const controller = new AbortController();
 		const command = this.opts.config.agentCommand;
 		this.verifications.add(controller);
 		try {
 			if (command === null) throw new Error("MCQ verification failed: no agent is configured");
-			const result: McqVerification = await (this.opts.verifyMcq ?? verifyMcq)(q, {
-				root: this.opts.root,
-				command,
-				signal: controller.signal,
-			});
+			const verify = this.opts.verifyMcq ?? verifyMcq;
+			const failures: string[] = [];
+			await Promise.all(items.map(async ({ label, mcq }) => {
+				const result = await verify(mcq, { root: this.opts.root, command, signal: controller.signal });
+				if (result.ok || controller.signal.aborted) return;
+				failures.push(label ? `part ${label}: ${result.error}` : result.error);
+				controller.abort();
+			}));
+			if (failures.length > 0) throw new Error(`MCQ verification failed: ${failures[0]}`);
 			if (controller.signal.aborted) throw new Error("MCQ verification cancelled");
-			if (!result.ok) throw new Error(`MCQ verification failed: ${result.error}`);
 		} finally {
 			this.verifications.delete(controller);
 		}
@@ -1008,7 +1016,7 @@ export class TurnRunner {
 		const existing = posed();
 		if (existing) return existing;
 		const epoch = this.verificationEpoch;
-		if (q.type === "mcq") await this.verifyQuestion(q);
+		await this.verifyQuestion(q);
 		if (this.verificationEpoch !== epoch || this.turn !== turn || (turn && turn.status !== "running")) {
 			throw new Error("The question's turn is no longer running");
 		}
@@ -1028,11 +1036,12 @@ export class TurnRunner {
 		feedback: string,
 	): { ok: true } | { ok: false; error: string } {
 		const cell = this.notebook.cells.find((c) => c.id === cellId);
-		if (!cell || cell.kind !== "question" || cell.question.type !== "free") {
-			return { ok: false, error: `No free-response question with id ${cellId}` };
+		const q = cell?.kind === "question" ? cell.question : undefined;
+		if (cell?.kind !== "question" || !(q?.type === "free" || (q?.type === "parts" && hasWrittenPart(q)))) {
+			return { ok: false, error: `No question with a written answer has id ${cellId}; picks and values are graded automatically` };
 		}
 		const response = cell.response;
-		if (response === undefined || response.type !== "free") {
+		if (response === undefined || (response.type !== "free" && response.type !== "parts")) {
 			return { ok: false, error: `Question ${cellId} has no answer yet` };
 		}
 		response.feedback = { verdict, markdown: repairEscapedNewlines(feedback) };

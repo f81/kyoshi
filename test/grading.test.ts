@@ -1,6 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import { MQ } from "../src/shared/grading/mq.js";
-import { gradeMcq, gradeShort, validateQuestion } from "../src/shared/grading/index.ts";
+import { gradeAnswer, gradeMcq, gradeShort, validateQuestion } from "../src/shared/grading/index.ts";
+import type { InputAnswer, Question } from "../src/shared/cells/question.ts";
+
+/** The PySpark pipeline check that used to be posed as typed answers. */
+const learnPart = {
+	type: "mcq",
+	prompt: "Which stages learn from the training data during `fit`?",
+	options: [{ text: "tokenizer", correct: false }, { text: "IDF", correct: true }, { text: "LogisticRegression", correct: true }],
+	explanation: "IDF learns document frequencies; LogisticRegression learns weights.",
+};
+const countPart = { type: "short", prompt: "How many stages of the fitted model are Estimators?", answers: ["0"], explanation: "fit replaced each Estimator by its model." };
+const pipelineArgs = {
+	type: "parts",
+	prompt: "The pipeline has three stages in this order: tokenizer, IDF, LogisticRegression.",
+	parts: [learnPart, countPart, { type: "free", prompt: "Why can the fitted pipeline transform test data?" }],
+	rubric: "(c) Every stage is a Transformer.",
+	modelAnswer: "(c) Each Estimator was replaced by the Transformer its fit returned.",
+};
 
 describe("MQ key grading", () => {
 	test("1/2", () => {
@@ -92,12 +109,37 @@ describe("validateQuestion", () => {
 		}
 	});
 
-	test("free parts must be 2–6 non-empty strings", () => {
-		const free = { type: "free", prompt: "p", rubric: "r", modelAnswer: "m" };
-		expect(validateQuestion({ ...free, parts: ["Why?", "When?"] }).question).toEqual({ ...free, type: "free", parts: ["Why?", "When?"] });
-		for (const parts of [["only one"], ["a", " "], ["a", "b", "c", "d", "e", "f", "g"]]) {
-			expect(validateQuestion({ ...free, parts }).problems).toEqual(["parts, when given, must be 2–6 non-empty strings"]);
-		}
+	test("short keeps its log base", () => {
+		const { question } = validateQuestion({ type: "short", prompt: "p", answers: ["log(8)"], log: "2", explanation: "e" });
+		expect(question?.type === "short" && question.log).toBe("2");
+	});
+
+	test("a parts check validates each part by its own type", () => {
+		const { question, problems } = validateQuestion(pipelineArgs);
+		expect(problems).toEqual([]);
+		expect(question?.type === "parts" && question.parts.map((p) => p.type)).toEqual(["mcq", "short", "free"]);
+		expect(question?.type === "parts" && question.rubric).toBe(pipelineArgs.rubric);
+
+		const noWritten = validateQuestion({ type: "parts", prompt: "p", parts: [learnPart, countPart], rubric: "r" }).question;
+		expect(noWritten?.type === "parts" && "rubric" in noWritten).toBe(false);
+
+		expect(validateQuestion({ ...pipelineArgs, rubric: undefined }).problems).toEqual(["rubric is required when a part is free"]);
+		expect(validateQuestion({ ...pipelineArgs, parts: [learnPart] }).problems).toEqual(["parts needs 2–6 sub-questions"]);
+		expect(
+			validateQuestion({ ...pipelineArgs, parts: [{ ...learnPart, options: learnPart.options.map((o) => ({ ...o, correct: false })) }, { type: "parts", prompt: "q" }] }).problems,
+		).toEqual(["part (a): no option is marked correct", "part (b): parts cannot nest; use mcq, short or free"]);
+		expect(validateQuestion({ type: "free", prompt: "p", parts: ["Why?", "When?"], rubric: "r", modelAnswer: "m" } as never).problems).toEqual([
+			`free takes no parts; for several sub-questions pose type "parts"`,
+		]);
+	});
+
+	test("a typed pick among listed items is rejected", () => {
+		const written = validateQuestion({ type: "free", prompt: "Which of these stages learn during `fit`?", rubric: "r", modelAnswer: "m" });
+		expect(written.problems[0]).toStartWith("the prompt asks the learner to pick from listed items");
+		const part = validateQuestion({ ...pipelineArgs, parts: [pipelineArgs.parts[0], { type: "free", prompt: "Which of the following holds?" }] });
+		expect(part.problems[0]).toStartWith("part (b): the prompt asks the learner to pick");
+		const pick = validateQuestion({ type: "mcq", prompt: "Which of these is right?", options: [{ text: "a", correct: true }, { text: "b", correct: false }], explanation: "e" });
+		expect(pick.problems).toEqual([]);
 	});
 
 	test("repairs doubly-escaped newlines in rendered text, keeping LaTeX and code", () => {
@@ -119,5 +161,40 @@ describe("validateQuestion", () => {
 			],
 			explanation: "Because $\\nu$ matters.\n\nSecond paragraph.",
 		});
+	});
+});
+
+describe("gradeAnswer", () => {
+	const pipeline = validateQuestion(pipelineArgs).question!;
+	const at = "2026-01-01T00:00:00.000Z";
+
+	test("grades picks and values per part and stores written text", () => {
+		expect(gradeAnswer("c1", pipeline, {
+			type: "parts",
+			answers: [{ type: "mcq", selected: [1, 2] }, { type: "short", input: "" }, { type: "free", text: "All transformers." }],
+		}, at)).toEqual({
+			type: "parts",
+			answers: [
+				{ type: "mcq", selected: [1, 2], correct: true },
+				{ type: "short", input: "", correct: false },
+				{ type: "free", text: "All transformers." },
+			],
+			at,
+		});
+	});
+
+	test("rejects payloads that do not fit the question", () => {
+		const free: InputAnswer = { type: "free", text: "x" };
+		const wrong: InputAnswer[][] = [
+			[{ type: "mcq", selected: [1] }, { type: "short", input: "0" }],
+			[{ type: "free", text: "x" }, { type: "short", input: "0" }, free],
+			[{ type: "mcq", selected: [3] }, { type: "short", input: "0" }, free],
+		];
+		for (const answers of wrong) {
+			expect(gradeAnswer("c1", pipeline, { type: "parts", answers }, at)).toBeUndefined();
+		}
+		expect(gradeAnswer("c1", pipeline, free, at)).toBeUndefined();
+		const single: Question = { type: "short", prompt: "p", answers: ["1/2"], explanation: "e" };
+		expect(gradeAnswer("c1", single, { type: "short", input: "0.5" }, at)).toEqual({ type: "short", input: "0.5", correct: true, at });
 	});
 });

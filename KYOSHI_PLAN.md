@@ -128,11 +128,16 @@ export type Cell =
 export type Question =
   | { type: "mcq"; prompt: string; options: { text: string; correct: boolean }[]; explanation: string }
   | { type: "short"; prompt: string; answers: string[]; tolerance?: { abs: number } | { rel: number }; log?: "e" | "2" | "10"; explanation: string }
-  | { type: "free"; prompt: string; parts?: string[]; rubric: string; modelAnswer: string };
+  | { type: "free"; prompt: string; rubric: string; modelAnswer: string }
+  | { type: "parts"; prompt: string; parts: QuestionPart[]; rubric?: string; modelAnswer?: string }; // rubric/modelAnswer iff a part is free
+export type QuestionPart = McqQuestion | ShortQuestion | { type: "free"; prompt: string }; // McqQuestion/ShortQuestion: the mcq and short shapes above
 export type QuestionResponse =
   | { type: "mcq"; selected: number[]; correct: boolean; at: string }
   | { type: "short"; input: string; correct: boolean; at: string }
-  | { type: "free"; text: string; at: string; feedback?: { verdict: "correct" | "partial" | "incorrect"; markdown: string } };
+  | { type: "free"; text: string; at: string; feedback?: Feedback }
+  | { type: "parts"; answers: PartResponse[]; at: string; feedback?: Feedback };
+type PartResponse = { type: "mcq"; selected: number[]; correct: boolean } | { type: "short"; input: string; correct: boolean } | { type: "free"; text: string };
+type Feedback = { verdict: "correct" | "partial" | "incorrect"; markdown: string };
 export type ServerEvent =
   | { type: "snapshot"; notebook: Notebook } | { type: "cell"; cell: Cell }
   | { type: "turn"; turn: Turn } | { type: "meta"; meta: NotebookMeta };
@@ -189,7 +194,7 @@ Cell ordering, revisions, and legacy threading:
 - Resolve the target's full current editable source without truncation: `content.markdown`, `prompt.text`, `question.question.prompt`, or `tensor.caption` (empty when absent). Supply the agent that source and field, the selection, and request, with explicit instructions to integrate its answer using `revise_cell` and preserve unrelated text and learner changes. Do not expose question answers or grading fields as editable source.
 - Stage replacements separately from the live notebook. Neither streaming text, intermediate persistence, nor SSE may expose an uncommitted replacement. Ignore assistant text and reject creation/feedback host tools during edit turns.
 - On successful model completion with a changed source, persist the replacement and `edit.updated:true` together, then update the live target and broadcast its `cell` before the completed `turn`. Only the allowed source field changes; metadata, other cells, question options/keys/rubrics/responses/feedback, and diagram source remain intact.
-- Before committing a changed `question.question.prompt` for an `mcq`, run `verifyMcq` on the staged question — the revised prompt with the existing options, key, and explanation — under the turn's abort signal. A rejection fails the edit with `Could not commit revision; the original cell was kept: MCQ verification failed: <error>` and leaves the live notebook untouched. A verifier error, timeout, or unreadable result rejects the same way; there is no fail-open path. "Only the supplied field is editable" still holds, so a prompt revision can only clarify wording, never change the givens or answer to fit the key.
+- Before committing a changed `question.question.prompt` of a question with options (an `mcq`, or a `parts` check with `mcq` parts), run `verifyQuestion` on the staged question — the revised prompt with the existing options, keys, and explanations — under the turn's abort signal. A rejection fails the edit with `Could not commit revision; the original cell was kept: MCQ verification failed: <error>` and leaves the live notebook untouched. A verifier error, timeout, or unreadable result rejects the same way; there is no fail-open path. "Only the supplied field is editable" still holds, so a prompt revision can only clarify wording, never change the givens or answer to fit the key.
 - A completed turn with no effective change becomes an error. A rejected edit with no later successful change, model error, abort, or failed commit leaves the original source intact; surface errors through the edit turn. Stop discards staged replacements, including after several successful tool calls.
 
 **Event fold for ordinary turns.** Every new cell inherits `turn.parentId`. Edit turns retain tool activity but suppress assistant text and `message_end` content creation.
@@ -216,8 +221,8 @@ Cell ordering, revisions, and legacy threading:
 **`answer(cellId, payload)`:**
 - 404 if the cell is unknown or not a question.
 - 409 `{error:"already_answered"}` if it already has a response. Each question accepts one locked submission.
-- 400 if the payload type does not match the question.
-- Grade it (step 7), store it, persist, broadcast.
+- 400 `payload does not match question` if the payload type differs from the question's, a `parts` payload has the wrong number of answers or a part answer of the wrong type, or an mcq selection holds an index outside the options.
+- Grade it with `gradeAnswer` (step 7), store it, persist, broadcast.
 
 **Per-answer rule:**
 - Every answered question gets its own `answers` turn; nothing waits for the rest of its set.
@@ -234,6 +239,11 @@ Cell ordering, revisions, and legacy threading:
   | Cell <id> (free): "<prompt>" — wrote:
      <text, indented 3 spaces>
      → Grade this with grade_response before writing feedback.
+  | Cell <id> (parts): "<prompt>"
+     (a) mcq: "<part prompt>" — chose: "…" — <correct|incorrect>; correct: "…"     (one line per part, in the single-question formats; a blank
+     (b) free: "<part prompt>" — wrote:                                             pick/value/text reads "left blank"; written text indented 6 spaces)
+        <text>
+     → Grade the written parts with grade_response before writing feedback: one verdict for the whole check, counting the parts graded above.   (only when a part is free)
   Your reply is inserted directly below this question. Say what was right or wrong and why. A correct mcq pick alone is weak evidence (it may be a guess); it is not proof the step landed. Do not end with a menu of options.
   then exactly one of:
   - <N> other question(s) of this set … still unanswered. Give feedback on this answer only — re-explain the idea if it was missed — and do not continue the lesson or pose new questions yet.
@@ -244,15 +254,16 @@ Cell ordering, revisions, and legacy threading:
 ### 6. Host tools (`src/server/tools.ts`)
 `TOOL_DEFS`:
 1. **`pose_question`** (label `Pose question`)
-   - Description: `Add a question cell to the notebook. The learner answers it in the UI; answers arrive in a later [kyoshi] message. While teaching, pose exactly one check after the step's explanation; a practice set may hold up to 5. Then end your turn.`
-   - Parameters (JSON Schema): `{type:"mcq"|"short"|"free" (required), prompt:string (required, markdown+LaTeX), options?:[{text:string, correct:boolean}], answers?:string[], tolerance?:{abs:number}|{rel:number}, log?:"e"|"2"|"10", explanation?:string, parts?:string[], rubric?:string, modelAnswer?:string}`.
+   - Description: `Add a question cell to the notebook. The learner answers it in the UI; answers arrive in a later [kyoshi] message. While teaching, pose exactly one check after the step's explanation; a practice set may hold up to 5. Then end your turn. Give every answer the simplest input that still shows the idea: never make the learner type a pick they could click. Every mcq, including an mcq part, is verified blind before it is published.` (plus the newline-escaping note).
+   - Parameters (JSON Schema): `{type:"mcq"|"short"|"free"|"parts" (required; described as "the simplest input that captures the answer"), prompt:string (required, markdown+LaTeX), options?:[{text:string, correct:boolean}], answers?:string[], tolerance?:{abs:number}|{rel:number}, log?:"e"|"2"|"10", explanation?:string, parts?:[{type:"mcq"|"short"|"free", prompt, options?, answers?, tolerance?, log?, explanation?}] (2–6), rubric?:string, modelAnswer?:string}`.
    - Handler: run `validateQuestion`.
      - If there are problems, return `isError:true` with `Invalid question: <problems joined "; ">`.
-     - Otherwise `await TurnRunner.addQuestion(question)`. For `mcq`, `addQuestion` first runs `verifyMcq`; a rejected or failed verification throws before any question cell exists. The tool returns `isError:true` with `Question not published: MCQ verification failed: <error>. Correct the entire question and try again, or use a short/free question.` Nothing is persisted or broadcast.
+     - Otherwise `await TurnRunner.addQuestion(question)`, which first runs `verifyQuestion`: `verifyMcq` on every multiple-choice item (`mcqItems`: the `mcq` itself, or each `mcq` part with prompt `<shared setup>\n\n<part prompt>`), in parallel; the first rejection aborts the others. A rejected or failed verification throws before any question cell exists. The tool returns `isError:true` with `Question not published: MCQ verification failed: <error>. Correct the entire question and try again, or use a short/free question.`, where `<error>` starts with `part (b): ` for a part. Nothing is persisted or broadcast.
      - On success return `Question posed as cell <id>; the learner sees it now. Unless you are posing more questions of a practice set, stop: end your turn without writing anything else — no confirmation that you posted it, no note on what comes next.` When no prose preceded the question, the result instead says later text is placed above the question: write the teaching or feedback it follows from (no confirmation), then end the turn once any remaining practice-set questions are posed.
 2. **`grade_response`** (label `Grade response`)
+   - Description: records the verdict and feedback for a question with written answers: a `free` question, or a `parts` check with a `free` part (one verdict for the whole check, counting its auto-graded parts).
    - Parameters: `{cellId:string, verdict:"correct"|"partial"|"incorrect", feedback:string}`, all required.
-   - Errors, each returned with `isError`: `No free-response question with id <cellId>` and `Question <cellId> has no answer yet`.
+   - Errors, each returned with `isError`: `No question with a written answer has id <cellId>; picks and values are graded automatically` (also for a `parts` check without a `free` part) and `Question <cellId> has no answer yet`.
    - Otherwise set `response.feedback = {verdict, markdown: feedback}`, persist, broadcast, and return `Recorded.`
 
 3. **`show_tensor_diagram`** (label `Show tensor diagram`)
@@ -274,7 +285,7 @@ Structural validation (`validateQuestion`) cannot catch a key or explanation tha
 
 `verifyMcq(question: Extract<Question, { type: "mcq" }>, options: VerifyMcqOptions): Promise<McqVerification>` is the only runtime export. `VerifyMcqOptions` is `{root, command, signal, timeoutMs?, createAgent?}` with `timeoutMs` a test/advanced override of the 120 s total budget and `createAgent` a test/DI seam that replaces the fresh ACP process; the file also exports the `McqVerification`, `VerifyMcqOptions`, `McqVerifierAgent`, and `McqVerifierAgentOptions` types.
 
-- **Gate placement.** `TurnRunner.addQuestion` awaits `verifyMcq` before appending an `mcq` cell, so no `mcq` is published without verification. The Ask revision commit awaits the same check on the staged question — revised prompt with the existing options, key, and explanation — before persisting. `short` and `free` never reach the verifier.
+- **Gate placement.** `TurnRunner.addQuestion` awaits `verifyQuestion` (every `mcq` item, see above) before appending the cell, so no options reach the learner unverified. The Ask revision commit awaits the same check on the staged question — revised prompt with the existing options, key, and explanation — before persisting. `short`, `free`, and `parts` checks without `mcq` parts never reach the verifier.
 - **Fresh agent, no teaching context.** Each check creates a new `AcpProcess` with the workspace's configured `agentCommand`, a fresh temporary session directory (no history), `hostTools: []` (no Kyoshi/MCP notebook tools), and an empty first-prompt prefix (no teacher prompt). It runs with the user's native agent permissions and is told to use no tools or internet; this is an independent reviewer, not a sandbox. The process is killed and closed, and the temp directory removed, on every exit path.
 - **Two phases, no authored key first.** The blind solve gets only the prompt and indexed option texts — no `correct` flags or explanation — and must return `{correctIndexes, solution, ambiguous}`; an empty or out-of-range index set, a repeated index, a missing solution, `ambiguous:true`, or a set different from the authored key set is a rejection. The review then gets the prompt, options, key, and explanation and must return `{valid, reason}`; it rejects a wrong or unjustified key, an explanation that disagrees with the key or implies another answer, options that give the answer away, or multiple defensible answers to a single-answer question. Explicit select-all questions may have multiple correct options; the solver's complete set must match the key.
 - **Fail closed.** Empty/malformed output, a missing or invalid field, spawn/agent failure, timeout, abort, ambiguity, solver/key disagreement, or a review rejection all return `ok:false` with a raw reason; `verifyMcq` itself never throws. The caller throws `Error("MCQ verification failed: <reason>")`; `pose_question` surfaces `Question not published: MCQ verification failed: <reason>. Correct the entire question and try again, or use a short/free question.`; the revision path surfaces `Could not commit revision; the original cell was kept: MCQ verification failed: <reason>`. No cell is persisted or broadcast, and no path falls back to publishing unverified.
@@ -294,11 +305,14 @@ Structural validation (`validateQuestion`) cannot catch a key or explanation tha
 **`index.ts`:**
 - `gradeMcq(q, selected)` = `q.options.every((o,i) => o.correct === selected.includes(i))`, i.e. an exact set match like mcpq's `isRight`.
 - `gradeShort(cellId, q, input)` = `MQ.grade({id: cellId, answers: q.answers, tolerance: q.tolerance, log: q.log}, input).ok`.
+- `gradeAnswer(cellId, question, payload, at)` grades a submission into a `QuestionResponse`, or `undefined` when the payload does not fit. A `parts` payload holds one answer per part; picks use `gradeMcq`, values `gradeShort` with id `<cellId>#<index>` (blank input is incorrect), written text is stored for `grade_response`.
 - `validateQuestion(args): {question?: Question; problems: string[]}`:
   - Every type needs a non-empty `prompt`.
   - mcq: needs ≥2 options with non-empty text, ≥1 correct (`no option is marked correct`), and an `explanation`. Rejected when the shortest correct option is ≥1.25× and ≥12 characters longer than the longest wrong option (`the correct option is clearly the longest …`), so length is not a giveaway.
-  - short: needs ≥1 answer, and each answer must satisfy `MQ.checkKey(a, log) === null`; otherwise report `answer "<a>": <err>`. Also needs an `explanation`.
-  - free: needs `rubric` and `modelAnswer`. Optional `parts` must be 2–6 non-empty strings (`parts, when given, must be 2–6 non-empty strings`).
+  - short: needs ≥1 answer, and each answer must satisfy `MQ.checkKey(a, log) === null`; otherwise report `answer "<a>": <err>`. Also needs an `explanation`. `log` is kept on the question.
+  - free: needs `rubric` and `modelAnswer`; `parts` is rejected (`free takes no parts; …`).
+  - parts: 2–6 sub-questions (`parts needs 2–6 sub-questions`), each an object validated like its type (no nesting); a `free` part is only its prompt. Part problems are prefixed `part (a): `. `rubric` and `modelAnswer` are required when a part is free and dropped otherwise.
+  - A `short` or `free` prompt (or part) matching "which [word] of these / those / the following" is rejected: it makes the learner type a pick. The problem tells the agent to use an mcq, plus a free part when the reasoning must be written.
 - The server grades authoritatively. The client imports `MQ` only for the live preview.
 
 ### 8. Persistence and export (`src/server/store.ts`, `src/shared/outline.ts`)
@@ -317,8 +331,10 @@ Structural validation (`validateQuestion`) cannot catch a key or explanation tha
   - question → `## Q<n>`, then the prompt, then:
     - mcq: `- [x]`/`- [ ]` options and a `> [!explanation]` block.
     - short: `answer: <answers joined ", ">` and the explanation callout.
-    - free: each part as `**(a)** <part>`, then `> [!example]- Model answer`.
-    - If answered: `> [!note] Your answer` with a summary.
+    - free: `> [!example]- Model answer`.
+    - parts: each part as `**(a)** <part>`, followed by its options or answer line and explanation for mcq/short parts; then the model answer when a part is free.
+    - If answered: `> [!note] Your answer` with a summary (one `**(a)** …` line per part).
+- Legacy notebooks: `normalizeNotebook` upgrades a `free` question with string `parts` into a `parts` check of written parts, splitting its joined answer (`**(a)** <part>\n\n<answer>` blocks, `_No answer._` for blanks) back into per-part answers and keeping its feedback. An answer that no longer splits keeps the single written form with the parts listed in the prompt.
 - A thread renders after its root as a `> [!quote]- Thread` callout, with each line prefixed `> `.
 
 **`extractOutline(nb): OutlineItem[]`**, where `OutlineItem = {cellId, level:1|2|3, kind:"prompt"|"heading"|"question", text, anchor, threadCount?}`:
@@ -348,7 +364,7 @@ Structural validation (`validateQuestion`) cannot catch a key or explanation tha
 | `DELETE /api/notebooks/:id` | 204; 409 while a turn is running |
 | `POST /api/notebooks/:id/prompt` | `{text (1-20000 chars), parentId?, quote?:{cellId,text}}` → 202 `{turnId}`; 400 if a referenced cell is unknown; 409 `turn_running` or `agent_not_configured`; 502 `agent_start_failed: <msg>` |
 | `POST /api/notebooks/:id/abort` | 204 |
-| `POST /api/notebooks/:id/cells/:cellId/response` | `{type:"mcq",selected:number[]}` \| `{type:"short",input}` \| `{type:"free",text}` → updated cell |
+| `POST /api/notebooks/:id/cells/:cellId/response` | `{type:"mcq",selected:number[]}` \| `{type:"short",input}` \| `{type:"free",text}` \| `{type:"parts",answers:(one of the first three per part)[]}` → updated cell; 400 `payload does not match question` |
 | `GET /api/notebooks/:id/events` | SSE: `snapshot` first, then `ServerEvent`s as `data: <json>\n\n`; `: ping` every 15 s |
 | `GET /api/sources` | `{files:[{path,size}], truncated}`, recursive; skips dot-names and `node_modules`; caps at 5000 |
 | `GET /api/sources/raw?path=` | `Bun.file` bytes with its content type. The path must stay under `root` after `realpath`, have no segment starting with `.`, and be a file; else 404 |
@@ -362,9 +378,9 @@ Structural validation (`validateQuestion`) cannot catch a key or explanation tha
 3. **Sources: retrieve, then rewrite.** Use the connected agent's available file-search/read tools; delegate retrieval only when that agent provides subagents. Rewrite in teaching order with course notation; never replace an explanation with a reading list. Inline `/source/<path>#L…` / `#page=` links provide provenance. Never read `.kyoshi/`.
 4. The method, condensed from learnharness `system-prompt.md` and `teacher/05-method.md`: understanding over recall, unconditional truths first, "how could I have discovered this?".
 5. **Teach mode — the tutoring loop** (from learnharness `teacher/{10-planning,20-teaching,30-question-principles}.md`, without predictions): read everything first; plan a chain of single-idea steps; for multi-step requests open with a short `## Plan: <subject>` list (no approval wait); every reply teaches one complete step (motivation, idea, worked example, pitfall) and then poses exactly one applied, diagnostic `pose_question` check and ends the turn. Branch on the answer: right → next step; right but shaky → fix, new check on the same step; wrong → name the wrong model, re-explain differently, new check; wrong again / don't know → split into sub-steps or back up to a missing prerequisite. No next-step menus; "skip"/"next"/"no quiz" honored; close with `## Summary`.
-6. Answer / Practice / Notes mode rules; voice (`shared/10-voice.md`); accuracy (`shared/15-accuracy.md`); answers as the learner model (`shared/16-mental-model.md`, adapted to mcq/short/free); formatting (LaTeX incl. the JSON-string `\\` rule, callouts — not foldable —, mermaid, `show_tensor_diagram`).
-7. Question fields per type and the short-answer key grammar in tool-argument form (`answers`, `tolerance`, `log`).
-8. **Question authoring and verification.** Work the problem before writing options, using tools for arithmetic, and make every field follow from that one solution (givens, options, correct flags, keys, explanation, rubric, model answer); prefer `short` for a computed value. Every `mcq` is published only after a fresh configured agent — no teacher prompt, notebook history, or Kyoshi tools — solves it blind and then reviews the options, key, and explanation. Publication is fail-closed: any disagreement, ambiguity, verifier error, timeout, or unreadable result rejects it and nothing is added. The same re-verification gates an `mcq` prompt revision against the unchanged options/key/explanation. A rejection is an authoring error: correct the whole question or switch to `short`/`free`; never retrofit the givens to defend a key or treat the rejected question as a learner misconception. The prompt states explicitly that this check is not a guarantee.
+6. Answer / Practice / Notes mode rules; voice (`shared/10-voice.md`); accuracy (`shared/15-accuracy.md`); answers as the learner model (`shared/16-mental-model.md`, adapted to mcq/short/free/parts); formatting (LaTeX incl. the JSON-string `\\` rule, callouts — not foldable —, mermaid, `show_tensor_diagram`).
+7. Question fields per type and the short-answer key grammar in tool-argument form (`answers`, `tolerance`, `log`). **The answer's shape picks the input**, the simplest that still shows the idea: a pick among named things → `mcq` (select-all when several apply); a value → `short`; reasoning, definitions, derivations, code → `free`; several of these in one step → one `parts` check, each part its own type. Never make the learner type a pick. A pick alone shows no reasoning, so when the reasoning matters add a `free` part; no more than two pick-only checks in a row. Rubrics grade only what the prompt asks.
+8. **Question authoring and verification.** Work the problem before writing options, using tools for arithmetic, and make every field follow from that one solution (givens, options, correct flags, keys, explanation, rubric, model answer); a value belongs in `short`, never among options. Every `mcq`, including each `mcq` part read after its shared setup, is published only after a fresh configured agent — no teacher prompt, notebook history, or Kyoshi tools — solves it blind and then reviews the options, key, and explanation. Publication is fail-closed: any disagreement, ambiguity, verifier error, timeout, or unreadable result rejects it and nothing is added. The same re-verification gates a prompt revision of a question with options against the unchanged options/key/explanation. A rejection is an authoring error: correct the whole question or switch to `short`/`free`; never retrofit the givens to defend a key or treat the rejected question as a learner misconception. The prompt states explicitly that this check is not a guarantee.
 
 `teacher-adhd.md` (ADHD mode) keeps the same tools and contract with smaller cells and lighter presentation, and includes the same teach loop ("one step, one check, then adapt") sized to its cell limits; outside teach mode it teaches directly without mandatory checks. Both prompts explicitly teach the in-place Ask protocol, exact replacement rules, editable-field limits, preservation of learner work, staged commit/abort behavior, prohibition on new cells or grading during revisions, and the solve-first, fail-closed MCQ publication/revision contract above. Both require formal, textbook-style headings (short noun phrases naming the concept; no conversational "you/we", questions, or clause-style titles) in every mode.
 
@@ -465,8 +481,8 @@ Neither teaching mode requires agent-private subagents or a `task` tool. Noteboo
     - Once answered, show the verdict, the accepted keys, and the explanation.
   - **free:**
     - An auto-growing mono `textarea` (`Mod+Enter` submits), with a live `<Markdown>` preview below it, debounced 150 ms, so LaTeX in `$…$` renders while typing.
-    - With `parts`, one labelled sub-question (`(a)`, `(b)`, …) and its own textarea + preview per part. `Check` needs at least one non-empty part; the submitted `text` is `joinPartAnswers`: each part as `**(a)** <part>` followed by its answer (`_No answer._` when blank), so the response, export, and `[kyoshi]` answer message stay one Markdown text.
-    - Once answered, the inputs are replaced by the rendered answer, then `Awaiting feedback…` until `feedback` arrives, then the verdict badge and the feedback markdown, plus a `Show model answer` disclosure.
+    - Once answered, the input is replaced by the rendered answer, then `Awaiting feedback…` until `feedback` arrives, then the verdict badge and the feedback markdown, plus a `Show model answer` disclosure.
+  - **parts:** the section label reads `Practice · <n> parts`. Under the shared prompt, each part is a labelled sub-question (`(a)`, `(b)`, …) followed by its own input from the three above (mcq option cards with radios or checkboxes, short field with preview, or textarea with preview). One `Check` submits every part; it needs at least one answered part and names the blank ones beside it (`(b) left blank`), and Enter / Mod+Enter in a part submit only when every part is answered. Once answered, mcq and short parts show their marks, verdict, accepted keys, and explanation in place; written parts show the rendered answer. Below a divider, a check with a written part shows the teacher's feedback flow (as free); otherwise the overall verdict (`Correct` when every part is right, `Incorrect` when none is, else `Partially correct`).
 - **`TensorView`** (`kind:"tensor"`, `{title, source, caption?}`): a "Graphical einops" (arXiv:2605.31485) tube diagram.
   - Language (`src/shared/tensor-diagram.ts`, shared with the tool validator): `axis` declarations (colour/label/desc) and one SSA statement per line: `input`, `map`/`softmax` (pointwise, optional `over` axis), `box` (tube-to-tube, e.g. a linear layer), `einsum … -> axes` (× then Σ over dropped axes), `mul`/`add` (broadcasting), `reduce`, `repeat`, `rearrange`, `cat`/`split` (pants/copants), `perm` (spectacles).
   - Layout (`src/shared/tensor-layout.ts`, browser-safe so the tool can size-check): columns by longest path, dummy segments for long edges, barycentric sweeps + isotonic regression for rows; a column gap widens with the steepest ribbon crossing it (capped) so fan-outs stay legible. Each axis is a nested band (outermost widest) with a coloured upper rim; ops morph the stack when axes appear or vanish. Unconsumed values are outputs on the right edge.
@@ -521,6 +537,8 @@ Prerequisites:
      - `validateQuestion` on a short question with answer `"2**"` reports `answer "2**"`.
      - An mcq with no correct option reports `no option is marked correct`.
      - An mcq whose correct option is clearly the longest is rejected; a slightly longer correct option, or a select-all set with a short correct option, passes.
+     - A short question keeps its `log` base. A `parts` check validates each part by its own type with `part (a): ` prefixes, needs a rubric only with a free part, rejects nesting and `free` with `parts`; a `short`/`free` "which of these…" prompt or part is rejected while an mcq one passes.
+     - `gradeAnswer` grades a parts submission per part (blank value incorrect, written text stored) and rejects a wrong answer count, a wrong part type, an out-of-range option, or a single answer to a parts check.
    - `test/mcq-verifier.test.ts` (fake ACP injected through `createAgent`):
      - A fresh disposable session solves blind from prompt+indexed options (no key), then reviews the key and explanation; local defects, solver/key disagreement, ambiguity, malformed output, agent refusal/error/abort, cancellation, timeout, and creation failure all return `ok:false` with a reason — never throw.
      - Every exit path kills/closes the agent and removes the temporary session directory; a single surrounding Markdown JSON fence is tolerated.
@@ -531,9 +549,11 @@ Prerequisites:
      - MCQ submission yields one feedback/lesson cell followed by its next question; a post-tool recap adds no duplicate content, SSE cell, or Markdown export. The following turn can stream normally. Question-first recorded turns retain their only explanation, placed above the question. A retried identical `pose_question` is verified and posted once, and its answer prompt carries no earlier-question placement note.
      - Answering both questions of a 2-question turn sends exactly one `answers` prompt, containing both cell ids.
      - Answering again returns 409.
+     - A `parts` check verifies its mcq part with prompt `<setup>\n\n<part>`, a rejection names the part and publishes nothing, the answer message lists every part, and `grade_response` records feedback for its written part.
      - Ask revises the selected passage in its existing cell, provides the full current source to the agent, preserves unrelated learner annotations and original `turnId`, and persists/exports the new source with no extra cells or thread.
      - Exercise each allowed field, including answered questions and empty tensor captions; options, answers, responses, feedback, diagram source, and legacy thread parents stay unchanged.
      - Ambiguous (including overlapping), missing, empty-on-nonempty, malformed, or no-op edits fail without changes. Abort after staged replacements, model error, and failed persistence all retain the original; completed-without-change reports an error. `parentId` without `quote` still creates an ordinary legacy reply.
+   - `test/store.test.ts`: the export renders a parts check (part options, explanation, model answer, per-part summary); loading upgrades legacy string `parts` into a parts check, splitting an answered one's joined text per part and folding an unsplittable one into a single written question.
    - `test/outline.test.ts`: markdown ``"## A\n```\n## not\n```\n### B"`` gives `A` (level 2, `-h0`) and `B` (level 3, `-h1`). A thread cell is excluded, and its root has `threadCount: 1`.
    - `test/workspace.test.ts`:
      - A second `initWorkspace` leaves `config.json` unchanged.

@@ -10,7 +10,7 @@ import { AcpProcess } from "../../src/server/acp.ts";
 import { verifyMcq } from "../../src/server/mcq-verifier.ts";
 import type { RpcFrame } from "../../src/server/agent.ts";
 import { runHostTool, TOOL_DEFS, type HostToolTarget } from "../../src/server/tools.ts";
-import type { Question } from "../../src/shared/cells/question.ts";
+import { mcqItems, type Question } from "../../src/shared/cells/question.ts";
 import { newId } from "../../src/shared/types.ts";
 
 const TIMEOUT_MS = 180_000;
@@ -29,8 +29,8 @@ function makeTarget(frames: RpcFrame[], root: string): HostToolTarget {
 			return { ok: false, error: "fixture has no edit target" };
 		},
 		async addQuestion(q: Question): Promise<string> {
-			if (q.type === "mcq") {
-				const result = await verifyMcq(q, { root, command: COMMAND, signal: AbortSignal.timeout(TIMEOUT_MS) });
+			for (const { mcq } of mcqItems(q)) {
+				const result = await verifyMcq(mcq, { root, command: COMMAND, signal: AbortSignal.timeout(TIMEOUT_MS) });
 				if (!result.ok) throw new Error(result.error);
 			}
 			const id = newId("c_");

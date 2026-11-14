@@ -53,6 +53,20 @@ function sampleNotebook(): Notebook {
 			modelAnswer: "It normalises by $P(B)$.",
 		},
 	});
+	const parts = cell({
+		kind: "question",
+		question: {
+			type: "parts",
+			prompt: "A pipeline: tokenizer, IDF, LogisticRegression.",
+			parts: [
+				{ type: "mcq", prompt: "Which stages learn?", options: [{ text: "IDF", correct: true }, { text: "tokenizer", correct: false }], explanation: "IDF counts documents." },
+				{ type: "free", prompt: "Why?" },
+			],
+			rubric: "r",
+			modelAnswer: "Fitted from data.",
+		},
+		response: { type: "parts", answers: [{ type: "mcq", selected: [0], correct: true }, { type: "free", text: "It counts." }], at: now },
+	});
 	const thread = cell({ kind: "content", markdown: "Because evidence updates beliefs.", parentId: prompt.id });
 	return {
 		id: newId("nb_"),
@@ -61,7 +75,7 @@ function sampleNotebook(): Notebook {
 		createdAt: now,
 		updatedAt: now,
 		version: 1,
-		cells: [prompt, cell({ kind: "content", markdown: "## Bayes\n$$P(A\\mid B)=\\frac{P(B\\mid A)P(A)}{P(B)}$$" }), mcq, short, free, thread],
+		cells: [prompt, cell({ kind: "content", markdown: "## Bayes\n$$P(A\\mid B)=\\frac{P(B\\mid A)P(A)}{P(B)}$$" }), mcq, short, free, parts, thread],
 		turns: {},
 	};
 }
@@ -79,6 +93,7 @@ describe("renderNotebookMarkdown", () => {
 		expect(md).toContain("> [!note] Your answer");
 		expect(md).toContain("> [!quote]- Thread");
 		expect(md).toContain("> Because evidence updates beliefs.");
+		expect(md).toContain("## Q4\n\nA pipeline: tokenizer, IDF, LogisticRegression.\n\n**(a)** Which stages learn?\n\n- [x] IDF\n- [ ] tokenizer\n\n> [!explanation]\n> IDF counts documents.\n\n**(b)** Why?\n\n> [!example]- Model answer\n> Fitted from data.\n\n> [!note] Your answer\n> **(a)** IDF — correct\n> \n> **(b)** It counts.");
 	});
 });
 
@@ -136,6 +151,34 @@ describe("NotebookStore", () => {
 			});
 			const response = loaded.cells[0]!.kind === "question" ? loaded.cells[0]!.response : undefined;
 			expect(response?.type === "free" ? response.feedback?.markdown : null).toBe("Good.\n\nNext step");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("load upgrades string parts into a parts check, splitting the joined answer", async () => {
+		const dir = await tmp();
+		try {
+			const store = new NotebookStore(dir);
+			const notebook = await store.createNotebook();
+			const at = new Date().toISOString();
+			const legacy = { type: "free", prompt: "Setup", parts: ["Why?", "When?"], rubric: "r", modelAnswer: "m" };
+			const feedback = { verdict: "partial", markdown: "Half." };
+			const answered = cell({
+				kind: "question",
+				question: legacy as never,
+				response: { type: "free", text: "**(a)** Why?\n\nBecause.\n\nIt holds.\n\n**(b)** When?\n\n_No answer._", at, feedback } as never,
+			});
+			const open = cell({ kind: "question", question: legacy as never });
+			const edited = cell({ kind: "question", question: legacy as never, response: { type: "free", text: "hand-edited", at } });
+			await writeFile(path.join(dir, "notebooks", `${notebook.id}.json`), JSON.stringify({ ...notebook, cells: [answered, open, edited] }));
+			const [a, b, c] = (await store.loadNotebook(notebook.id))!.cells as Extract<Cell, { kind: "question" }>[];
+			const parts = { type: "parts", prompt: "Setup", parts: [{ type: "free", prompt: "Why?" }, { type: "free", prompt: "When?" }], rubric: "r", modelAnswer: "m" };
+			expect(a!.question).toEqual(parts as never);
+			expect(a!.response).toEqual({ type: "parts", answers: [{ type: "free", text: "Because.\n\nIt holds." }, { type: "free", text: "" }], at, feedback } as never);
+			expect(b!.question).toEqual(parts as never);
+			expect(c!.question).toEqual({ type: "free", prompt: "Setup\n\n**(a)** Why?\n\n**(b)** When?", rubric: "r", modelAnswer: "m" });
+			expect(c!.response).toEqual({ type: "free", text: "hand-edited", at });
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}

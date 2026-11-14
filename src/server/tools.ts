@@ -5,49 +5,68 @@ import { parseTensorDiagram, TENSOR_DIAGRAM_LIMITS, TENSOR_DIAGRAM_SYNTAX } from
 import { layoutTensorDiagram } from "../shared/tensor-layout.ts";
 import type { HostToolResult, RpcHostToolDefinition } from "./agent.ts";
 
+/** Fields of one mcq, short, or free item: a whole question or one part of a `parts` check. */
+const ITEM_PROPERTIES = {
+	prompt: {
+		type: "string",
+		description: "The question text. Markdown with LaTeX in $…$ / $$…$$.",
+	},
+	options: {
+		type: "array",
+		items: {
+			type: "object",
+			properties: { text: { type: "string" }, correct: { type: "boolean" } },
+			required: ["text", "correct"],
+		},
+		description: "mcq only: the answer options. Mark several correct for a select-all pick.",
+	},
+	answers: {
+		type: "array",
+		items: { type: "string" },
+		description: "short only: accepted answer keys (short-answer key grammar).",
+	},
+	tolerance: {
+		oneOf: [
+			{ type: "object", properties: { abs: { type: "number" } }, required: ["abs"] },
+			{ type: "object", properties: { rel: { type: "number" } }, required: ["rel"] },
+		],
+		description: "short only: numeric tolerance.",
+	},
+	log: {
+		type: "string",
+		enum: ["e", "2", "10"],
+		description: "short only: logarithm base for log() in keys.",
+	},
+	explanation: { type: "string", description: "mcq/short: shown after answering." },
+} as const;
+
 const POSE_QUESTION_PARAMETERS = {
 	type: "object",
 	properties: {
-		type: { type: "string", enum: ["mcq", "short", "free"], description: "Question type." },
-		prompt: {
+		type: {
 			type: "string",
-			description: "The question text. Markdown with LaTeX in $…$ / $$…$$.",
+			enum: ["mcq", "short", "free", "parts"],
+			description:
+				"The simplest input that captures the answer. mcq: a pick among things the question names (select-all when several apply). short: a value or expression. free: written reasoning, a definition, a derivation, code. parts: one check with several sub-questions, each with its own type.",
 		},
-		options: {
-			type: "array",
-			items: {
-				type: "object",
-				properties: { text: { type: "string" }, correct: { type: "boolean" } },
-				required: ["text", "correct"],
-			},
-			description: "mcq only: the answer options.",
-		},
-		answers: {
-			type: "array",
-			items: { type: "string" },
-			description: "short only: accepted answer keys (short-answer key grammar).",
-		},
-		tolerance: {
-			oneOf: [
-				{ type: "object", properties: { abs: { type: "number" } }, required: ["abs"] },
-				{ type: "object", properties: { rel: { type: "number" } }, required: ["rel"] },
-			],
-			description: "short only: numeric tolerance.",
-		},
-		log: {
-			type: "string",
-			enum: ["e", "2", "10"],
-			description: "short only: logarithm base for log() in keys.",
-		},
-		explanation: { type: "string", description: "mcq/short: shown after answering." },
+		...ITEM_PROPERTIES,
 		parts: {
 			type: "array",
-			items: { type: "string" },
+			minItems: 2,
+			maxItems: 6,
+			items: {
+				type: "object",
+				properties: {
+					type: { type: "string", enum: ["mcq", "short", "free"], description: "This part's input." },
+					...ITEM_PROPERTIES,
+				},
+				required: ["type", "prompt"],
+			},
 			description:
-				"free only, optional: 2–6 sub-questions (Markdown), each answered in its own input field and labelled (a), (b), …. Use when one check asks for several distinct points; keep the shared setup in prompt and do not repeat the parts there.",
+				"parts only: 2–6 sub-questions labelled (a), (b), …, each with its type's fields (an mcq part has options + explanation, a short part answers + explanation, a free part only its prompt). Keep the shared setup in prompt and do not repeat the parts there.",
 		},
-		rubric: { type: "string", description: "free only: grading rubric." },
-		modelAnswer: { type: "string", description: "free only: model answer." },
+		rubric: { type: "string", description: "free, or parts with a free part: grading rubric for the written answers. Grade only what the prompts ask." },
+		modelAnswer: { type: "string", description: "free, or parts with a free part: model answer to the written parts, labelled (a), (b), … for parts." },
 	},
 	required: ["type", "prompt"],
 } as const;
@@ -57,14 +76,14 @@ export const TOOL_DEFS: RpcHostToolDefinition[] = [
 		name: "pose_question",
 		label: "Pose question",
 		description:
-			"Add a question cell to the notebook. The learner answers it in the UI; answers arrive in a later [kyoshi] message. While teaching, pose exactly one check after the step's explanation; a practice set may hold up to 5. Then end your turn. String values are rendered as Markdown: escape newlines exactly once (`\\n`) inside the JSON you write; never double-escape them.",
+			"Add a question cell to the notebook. The learner answers it in the UI; answers arrive in a later [kyoshi] message. While teaching, pose exactly one check after the step's explanation; a practice set may hold up to 5. Then end your turn. Give every answer the simplest input that still shows the idea: never make the learner type a pick they could click. Every mcq, including an mcq part, is verified blind before it is published. String values are rendered as Markdown: escape newlines exactly once (`\\n`) inside the JSON you write; never double-escape them.",
 		parameters: POSE_QUESTION_PARAMETERS,
 	},
 	{
 		name: "grade_response",
 		label: "Grade response",
 		description:
-			"Record verdict and feedback for a free-response question the learner answered.",
+			"Record verdict and feedback for a question with written answers the learner answered: a free question, or a parts check with a free part (one verdict for the whole check, counting its auto-graded parts).",
 		parameters: {
 			type: "object",
 			properties: {
