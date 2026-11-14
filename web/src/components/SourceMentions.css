@@ -20,7 +20,8 @@
 }
 
 /* Filename chip: rendered references and the composer's atomic mentions.
- * Inline (not inline-flex) so it sits on the text baseline and wraps. */
+ * Inline (not inline-flex) so it sits on the text baseline; nowrap keeps the
+ * pill on one line instead of splitting between icon and name. */
 .mention-chip,
 .prose-k .mention-chip {
 	padding: 0.0625em 0.4em 0.0625em 0.3em;
@@ -34,9 +35,7 @@
 	font-weight: 500;
 	text-decoration: none;
 	cursor: pointer;
-	overflow-wrap: anywhere;
-	-webkit-box-decoration-break: clone;
-	box-decoration-break: clone;
+	white-space: nowrap;
 }
 .mention-chip::before {
 	content: "";
