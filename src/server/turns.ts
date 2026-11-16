@@ -3,6 +3,7 @@ import path from "node:path";
 import { gradeAnswer } from "../shared/grading/index.ts";
 import {
 	hasWrittenPart,
+	isInputCell,
 	mcqItems,
 	partLabel,
 	type PartResponse,
@@ -102,17 +103,45 @@ function truncate(s: string, n: number): string {
 	return s.length <= n ? s : s.slice(0, n);
 }
 
-/** `"<prompt>" — <what the learner gave>` for one answered item; written text follows on its own lines. */
+/** `"<prompt>" — <what the learner gave>` for one answered item; written text,
+ * grid cells and match items follow on their own lines. */
 function describeAnswer(item: QuestionPart, r: PartResponse): string[] {
+	const verdict = (correct: boolean) => (correct ? "correct" : "incorrect");
 	if (item.type === "mcq" && r.type === "mcq") {
 		const chose = r.selected.map((idx) => item.options[idx]?.text ?? "").filter((t) => t !== "").join(" | ");
 		const correct = item.options.filter((o) => o.correct).map((o) => o.text).join(" | ");
 		const given = chose ? `chose: "${chose}"` : "left blank";
-		return [`"${truncate(item.prompt, 200)}" — ${given} — ${r.correct ? "correct" : "incorrect"}; correct: "${correct}"`];
+		return [`"${truncate(item.prompt, 200)}" — ${given} — ${verdict(r.correct)}; correct: "${correct}"`];
 	}
 	if (item.type === "short" && r.type === "short") {
 		const given = r.input.trim() ? `answered: \`${r.input}\`` : "left blank";
-		return [`"${item.prompt}" — ${given} — ${r.correct ? "correct" : "incorrect"}; key: ${item.answers.join(", ")}`];
+		return [`"${item.prompt}" — ${given} — ${verdict(r.correct)}; key: ${item.answers.join(", ")}`];
+	}
+	if (item.type === "grid" && r.type === "grid") {
+		let right = 0;
+		const cells = item.rows.flatMap((row, i) => row.flatMap((cell, j) => {
+			if (!isInputCell(cell)) return [];
+			const correct = r.marks[i]?.[j] === true;
+			if (correct) right++;
+			const name = [item.rowLabels?.[i] ?? `row ${i + 1}`, item.colLabels?.[j] ?? (row.length > 1 ? `column ${j + 1}` : "")].filter(Boolean).join(", ");
+			const input = r.inputs[i]?.[j]?.trim() ?? "";
+			return [`${name}: ${input ? `\`${input}\`` : "left blank"} — ${verdict(correct)}; key: ${cell.answers.join(", ")}`];
+		}));
+		return [`"${truncate(item.prompt, 200)}" — ${right}/${cells.length} cells correct:`, ...cells];
+	}
+	if (item.type === "order" && r.type === "order") {
+		const chain = (order: number[]) => order.map((i) => `"${item.sequence[i]}"`).join(" → ");
+		const key = r.correct ? "" : `; correct order: ${chain(item.sequence.map((_, i) => i))}`;
+		return [`"${truncate(item.prompt, 200)}" — arranged: ${chain(r.order)} — ${verdict(r.correct)}${key}`];
+	}
+	if (item.type === "match" && r.type === "match") {
+		const rows = item.items.map((it, i) => {
+			const pick = r.selected[i];
+			const chose = pick === null || pick === undefined ? "left blank" : `chose "${item.choices[pick]}"`;
+			return `"${it.text}" — ${chose} — ${pick === it.answer ? "correct" : `incorrect; correct: "${item.choices[it.answer]}"`}`;
+		});
+		const right = item.items.filter((it, i) => r.selected[i] === it.answer).length;
+		return [`"${truncate(item.prompt, 200)}" — ${right}/${item.items.length} matched:`, ...rows];
 	}
 	if (r.type === "free") return r.text.trim() ? [`"${item.prompt}" — wrote:`, ...r.text.split("\n")] : [`"${item.prompt}" — left blank`];
 	return [];
@@ -855,7 +884,7 @@ export class TurnRunner {
 			.slice(cells.indexOf(cell) + 1)
 			.filter((c) => c.parentId === cell.parentId && !setTurns.has(c.turnId)).length;
 		lines.push(
-			"Your reply is inserted directly below this question. Say what was right or wrong and why. A correct mcq pick alone is weak evidence (it may be a guess); it is not proof the step landed. Do not end with a menu of options.",
+			"Your reply is inserted directly below this question. Say what was right or wrong and why. A correct pick (mcq, match, or order) alone is weak evidence (it may be a guess); it is not proof the step landed. Do not end with a menu of options.",
 		);
 		if (open > 0) {
 			lines.push(

@@ -5,7 +5,7 @@ import { parseTensorDiagram, TENSOR_DIAGRAM_LIMITS, TENSOR_DIAGRAM_SYNTAX } from
 import { layoutTensorDiagram } from "../shared/tensor-layout.ts";
 import type { HostToolResult, RpcHostToolDefinition } from "./agent.ts";
 
-/** Fields of one mcq, short, or free item: a whole question or one part of a `parts` check. */
+/** Fields of one input: a whole question or one part of a `parts` check. */
 const ITEM_PROPERTIES = {
 	prompt: {
 		type: "string",
@@ -30,14 +30,54 @@ const ITEM_PROPERTIES = {
 			{ type: "object", properties: { abs: { type: "number" } }, required: ["abs"] },
 			{ type: "object", properties: { rel: { type: "number" } }, required: ["rel"] },
 		],
-		description: "short only: numeric tolerance.",
+		description: "short and grid only: numeric tolerance.",
 	},
 	log: {
 		type: "string",
 		enum: ["e", "2", "10"],
-		description: "short only: logarithm base for log() in keys.",
+		description: "short and grid only: logarithm base for log() in keys.",
 	},
-	explanation: { type: "string", description: "mcq/short: shown after answering." },
+	layout: {
+		type: "string",
+		enum: ["matrix", "table"],
+		description: "grid only. matrix: a bracketed vector or matrix, no labels. table: a ruled table labelled by rowLabels and/or colLabels (named values in one column, or a table to complete).",
+	},
+	rows: {
+		type: "array",
+		items: {
+			type: "array",
+			items: {
+				type: "object",
+				properties: {
+					answers: { type: "array", items: { type: "string" }, description: "An input cell: accepted keys, graded like short." },
+					given: { type: "string", description: "A cell shown filled in (Markdown)." },
+				},
+			},
+		},
+		description: "grid only: the cells row by row, every row the same length, at most 8 rows × 6 columns, at least two input cells. Each cell is {answers: [...]} or {given: \"...\"}.",
+	},
+	rowLabels: { type: "array", items: { type: "string" }, description: "grid table only: one Markdown label per row." },
+	colLabels: { type: "array", items: { type: "string" }, description: "grid table only: one Markdown header per column." },
+	sequence: {
+		type: "array",
+		items: { type: "string" },
+		description: "order only: 3–8 items (Markdown) in their correct order. The learner sees them shuffled and drags them into place; exactly one order may be right.",
+	},
+	choices: {
+		type: "array",
+		items: { type: "string" },
+		description: "match only: 2–5 choices every item picks from (e.g. Estimator / Transformer, true / false, agrees / disagrees).",
+	},
+	items: {
+		type: "array",
+		items: {
+			type: "object",
+			properties: { text: { type: "string" }, answer: { type: "string", description: "The correct choice, copied exactly from choices." } },
+			required: ["text", "answer"],
+		},
+		description: "match only: 2–8 items, each with its correct choice.",
+	},
+	explanation: { type: "string", description: "Every type except free: shown after answering." },
 } as const;
 
 const POSE_QUESTION_PARAMETERS = {
@@ -45,9 +85,9 @@ const POSE_QUESTION_PARAMETERS = {
 	properties: {
 		type: {
 			type: "string",
-			enum: ["mcq", "short", "free", "parts"],
+			enum: ["mcq", "match", "order", "short", "grid", "free", "parts"],
 			description:
-				"The simplest input that captures the answer. mcq: a pick among things the question names (select-all when several apply). short: a value or expression. free: written reasoning, a definition, a derivation, code. parts: one check with several sub-questions, each with its own type.",
+				"The simplest input that captures the answer; written text is the last resort. mcq: one pick, or select-all, among things the question names. match: each of several items takes one of the same choices (classify, true/false per statement). order: arrange steps or items into sequence. short: one value or expression. grid: several values answered together (named values, a vector or matrix, a table to complete). free: reasoning, a definition, a derivation or code, only when the words are the point. parts: one check of sub-questions, each with its own type.",
 		},
 		...ITEM_PROPERTIES,
 		parts: {
@@ -57,13 +97,13 @@ const POSE_QUESTION_PARAMETERS = {
 			items: {
 				type: "object",
 				properties: {
-					type: { type: "string", enum: ["mcq", "short", "free"], description: "This part's input." },
+					type: { type: "string", enum: ["mcq", "match", "order", "short", "grid", "free"], description: "This part's input." },
 					...ITEM_PROPERTIES,
 				},
 				required: ["type", "prompt"],
 			},
 			description:
-				"parts only: 2–6 sub-questions labelled (a), (b), …, each with its type's fields (an mcq part has options + explanation, a short part answers + explanation, a free part only its prompt). Keep the shared setup in prompt and do not repeat the parts there.",
+				"parts only: 2–6 sub-questions labelled (a), (b), …, each with its type's fields and explanation (a free part has only its prompt). Keep the shared setup in prompt and do not repeat the parts there.",
 		},
 		rubric: { type: "string", description: "free, or parts with a free part: grading rubric for the written answers. Grade only what the prompts ask." },
 		modelAnswer: { type: "string", description: "free, or parts with a free part: model answer to the written parts, labelled (a), (b), … for parts." },
@@ -76,7 +116,7 @@ export const TOOL_DEFS: RpcHostToolDefinition[] = [
 		name: "pose_question",
 		label: "Pose question",
 		description:
-			"Add a question cell to the notebook. The learner answers it in the UI; answers arrive in a later [kyoshi] message. While teaching, pose exactly one check after the step's explanation; a practice set may hold up to 5. Then end your turn. Give every answer the simplest input that still shows the idea: never make the learner type a pick they could click. Every mcq, including an mcq part, is verified blind before it is published. String values are rendered as Markdown: escape newlines exactly once (`\\n`) inside the JSON you write; never double-escape them.",
+			"Add a question cell to the notebook. The learner answers it in the UI; answers arrive in a later [kyoshi] message. While teaching, pose exactly one check after the step's explanation; a practice set may hold up to 5. Then end your turn. Give every answer the simplest input that still shows the idea, and written text only when the words are the point: never make the learner type a pick they could click, several values into one box, or a matrix as text. Every mcq and match, including those inside parts, is verified blind before it is published. String values are rendered as Markdown: escape newlines exactly once (`\\n`) inside the JSON you write; never double-escape them.",
 		parameters: POSE_QUESTION_PARAMETERS,
 	},
 	{

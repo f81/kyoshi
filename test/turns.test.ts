@@ -865,6 +865,52 @@ describe("TurnRunner", () => {
 		await expect(runner.answer(question.id, { type: "parts", answers: [] })).rejects.toMatchObject({ status: 409 });
 	});
 
+	test("a match is verified as its pairings, and grid, order, and match answers reach the agent cell by cell", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const check = {
+			type: "parts",
+			prompt: "Spark ML pipeline: tokenizer, IDF, LogisticRegression.",
+			parts: [
+				{ type: "match", prompt: "Kind of each stage?", choices: ["Estimator", "Transformer"], items: [{ text: "IDF", answer: "Estimator" }, { text: "Tokenizer", answer: "Transformer" }], explanation: "IDF learns." },
+				{ type: "order", prompt: "Order the stages.", sequence: ["tokenizer", "IDF", "LogisticRegression"], explanation: "As listed." },
+				{ type: "grid", prompt: "Cutoff", layout: "table", rowLabels: ["area", "df"], rows: [[{ answers: ["0.002"] }], [{ answers: ["20"] }]], explanation: "e" },
+			],
+		};
+		const verified: { prompt: string; options: { text: string; correct: boolean }[] }[] = [];
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [{ type: "prompt_result", status: "completed" }], store, async (q) => {
+			verified.push(q);
+			return { ok: true };
+		});
+		await runner.startPrompt({ text: "Check me" });
+		expect((await runHostTool({ toolName: "pose_question", arguments: check }, runner)).isError).not.toBe(true);
+		expect(verified.map((q) => q.options.filter((o) => o.correct).map((o) => o.text))).toEqual([["IDF → Estimator", "Tokenizer → Transformer"]]);
+		expect(verified[0]!.prompt).toStartWith("Spark ML pipeline: tokenizer, IDF, LogisticRegression.\n\nKind of each stage?");
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+
+		const question = notebook.cells.find((cell) => cell.kind === "question")!;
+		box.connection!.prepareTurn([{ type: "prompt_result", status: "completed" }]);
+		await runner.answer(question.id, {
+			type: "parts",
+			answers: [{ type: "match", selected: [0, null] }, { type: "order", order: [1, 0, 2] }, { type: "grid", inputs: [["0.1/50"], ["21"]] }],
+		});
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+		const message = box.connection!.messages.at(-1)!;
+		expect(message).toContain([
+			`   (a) match: "Kind of each stage?" — 1/2 matched:`,
+			`      "IDF" — chose "Estimator" — correct`,
+			`      "Tokenizer" — left blank — incorrect; correct: "Transformer"`,
+			`   (b) order: "Order the stages." — arranged: "IDF" → "tokenizer" → "LogisticRegression" — incorrect; correct order: "tokenizer" → "IDF" → "LogisticRegression"`,
+			`   (c) grid: "Cutoff" — 1/2 cells correct:`,
+			"      area: `0.1/50` — correct; key: 0.002",
+			"      df: `21` — incorrect; key: 20",
+		].join("\n"));
+		expect(message).not.toContain("grade_response");
+	});
+
 	test("answers left waiting by the old whole-set rule are reported when the learner answers again", async () => {
 		const kyoshiDir = await tempDir();
 		const store = new NotebookStore(kyoshiDir);

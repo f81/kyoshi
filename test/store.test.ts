@@ -67,6 +67,27 @@ function sampleNotebook(): Notebook {
 		},
 		response: { type: "parts", answers: [{ type: "mcq", selected: [0], correct: true }, { type: "free", text: "It counts." }], at: now },
 	});
+	const inputs = cell({
+		kind: "question",
+		question: {
+			type: "parts",
+			prompt: "Spark and ANOVA.",
+			parts: [
+				{ type: "grid", prompt: "Fill in the df.", layout: "table", rowLabels: ["Regression", "Error"], colLabels: ["SS", "df"], rows: [[{ given: "120" }, { answers: ["2"] }], [{ given: "80" }, { answers: ["20", "n-3"] }]], explanation: "$n-p$." },
+				{ type: "order", prompt: "Order the phases.", sequence: ["map", "shuffle", "reduce"], explanation: "Map first." },
+				{ type: "match", prompt: "Kind of each stage?", choices: ["Estimator", "Transformer"], items: [{ text: "IDF", answer: 0 }, { text: "Tokenizer", answer: 1 }], explanation: "IDF learns." },
+			],
+		},
+		response: {
+			type: "parts",
+			answers: [
+				{ type: "grid", inputs: [["", "2"], ["", "21"]], marks: [[true, true], [true, false]], correct: false },
+				{ type: "order", order: [0, 2, 1], correct: false },
+				{ type: "match", selected: [0, null], correct: false },
+			],
+			at: now,
+		},
+	});
 	const thread = cell({ kind: "content", markdown: "Because evidence updates beliefs.", parentId: prompt.id });
 	return {
 		id: newId("nb_"),
@@ -75,7 +96,7 @@ function sampleNotebook(): Notebook {
 		createdAt: now,
 		updatedAt: now,
 		version: 1,
-		cells: [prompt, cell({ kind: "content", markdown: "## Bayes\n$$P(A\\mid B)=\\frac{P(B\\mid A)P(A)}{P(B)}$$" }), mcq, short, free, parts, thread],
+		cells: [prompt, cell({ kind: "content", markdown: "## Bayes\n$$P(A\\mid B)=\\frac{P(B\\mid A)P(A)}{P(B)}$$" }), mcq, short, free, parts, inputs, thread],
 		turns: {},
 	};
 }
@@ -94,6 +115,16 @@ describe("renderNotebookMarkdown", () => {
 		expect(md).toContain("> [!quote]- Thread");
 		expect(md).toContain("> Because evidence updates beliefs.");
 		expect(md).toContain("## Q4\n\nA pipeline: tokenizer, IDF, LogisticRegression.\n\n**(a)** Which stages learn?\n\n- [x] IDF\n- [ ] tokenizer\n\n> [!explanation]\n> IDF counts documents.\n\n**(b)** Why?\n\n> [!example]- Model answer\n> Fitted from data.\n\n> [!note] Your answer\n> **(a)** IDF — correct\n> \n> **(b)** It counts.");
+		expect(md).toContain([
+			"## Q5", "", "Spark and ANOVA.", "",
+			"**(a)** Fill in the df.", "", "| | SS | df |", "|---|---|---|", "| Regression | 120 | `2` |", "| Error | 80 | `20` or `n-3` |", "", "> [!explanation]", "> $n-p$.", "",
+			"**(b)** Order the phases.", "", "1. map", "2. shuffle", "3. reduce", "", "> [!explanation]", "> Map first.", "",
+			"**(c)** Kind of each stage?", "", "- IDF → **Estimator**", "- Tokenizer → **Transformer**", "", "> [!explanation]", "> IDF learns.", "",
+			"> [!note] Your answer",
+			"> **(a)** [120, 2; 80, 21] — partly correct", "> ",
+			"> **(b)** map → reduce → shuffle — incorrect", "> ",
+			"> **(c)** IDF → Estimator; Tokenizer → _ — partly correct",
+		].join("\n"));
 	});
 });
 

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { MQ } from "../src/shared/grading/mq.js";
-import { gradeAnswer, gradeMcq, gradeShort, validateQuestion } from "../src/shared/grading/index.ts";
-import type { InputAnswer, Question } from "../src/shared/cells/question.ts";
+import { gradeAnswer, gradeMcq, gradeShort, validateQuestion, type QuestionArgs } from "../src/shared/grading/index.ts";
+import { autoVerdict, mcqItems, type AutoResponse, type GridQuestion, type InputAnswer, type MatchQuestion, type Question } from "../src/shared/cells/question.ts";
 
 /** The PySpark pipeline check that used to be posed as typed answers. */
 const learnPart = {
@@ -127,7 +127,7 @@ describe("validateQuestion", () => {
 		expect(validateQuestion({ ...pipelineArgs, parts: [learnPart] }).problems).toEqual(["parts needs 2–6 sub-questions"]);
 		expect(
 			validateQuestion({ ...pipelineArgs, parts: [{ ...learnPart, options: learnPart.options.map((o) => ({ ...o, correct: false })) }, { type: "parts", prompt: "q" }] }).problems,
-		).toEqual(["part (a): no option is marked correct", "part (b): parts cannot nest; use mcq, short or free"]);
+		).toEqual(["part (a): no option is marked correct", "part (b): parts cannot nest; give each part its own input type"]);
 		expect(validateQuestion({ type: "free", prompt: "p", parts: ["Why?", "When?"], rubric: "r", modelAnswer: "m" } as never).problems).toEqual([
 			`free takes no parts; for several sub-questions pose type "parts"`,
 		]);
@@ -140,6 +140,67 @@ describe("validateQuestion", () => {
 		expect(part.problems[0]).toStartWith("part (b): the prompt asks the learner to pick");
 		const pick = validateQuestion({ type: "mcq", prompt: "Which of these is right?", options: [{ text: "a", correct: true }, { text: "b", correct: false }], explanation: "e" });
 		expect(pick.problems).toEqual([]);
+	});
+
+	test("labelled sub-questions behind one input are rejected; f(a) and f(b) in the text are not", () => {
+		const labelled = "Model with $X_1, X_2$.\n\n(a) Write the Bonferroni cutoff.\n(b) Is case 9 outlying?";
+		expect(validateQuestion({ type: "free", prompt: labelled, rubric: "r", modelAnswer: "m" }).problems[0]).toStartWith("the prompt holds labelled sub-questions");
+		expect(validateQuestion({ type: "short", prompt: `**(a)** Area?\n**(b)** df?`, answers: ["1"], explanation: "e" }).problems[0]).toStartWith("the prompt holds labelled sub-questions");
+		expect(validateQuestion({ type: "short", prompt: "Compute $f(a) - f(b)$ for $a=1$, $b=2$.", answers: ["1"], explanation: "e" }).problems).toEqual([]);
+	});
+
+	test("a grid builds a bracketed matrix or a labelled table and checks every cell", () => {
+		const S = (jk: string) => ({ answers: [`S_{${jk}}`] });
+		const matrix = validateQuestion({ type: "grid", prompt: "$X'X$", layout: "matrix", rows: [[S("22"), S("23")], [S("23"), S("33")]], explanation: "e" });
+		expect(matrix).toEqual({
+			problems: [],
+			question: { type: "grid", prompt: "$X'X$", layout: "matrix", rows: [[S("22"), S("23")], [S("23"), S("33")]], explanation: "e" },
+		});
+		const table = validateQuestion({
+			type: "grid", prompt: "ANOVA", layout: "table", rowLabels: ["Regression", "Error"], colLabels: ["SS", "df"],
+			rows: [[{ given: "120" }, { answers: ["2"] }], [{ given: "80" }, { answers: ["20"] }]], tolerance: { abs: 0.5 }, log: "2", explanation: "e",
+		}).question as GridQuestion;
+		expect(table.rows[0]).toEqual([{ given: "120" }, { answers: ["2"] }]);
+		expect([table.rowLabels, table.colLabels, table.tolerance, table.log]).toEqual([["Regression", "Error"], ["SS", "df"], { abs: 0.5 }, "2"]);
+
+		const problems = (args: Partial<QuestionArgs>) => validateQuestion({ type: "grid", prompt: "p", layout: "matrix", rows: [[S("1"), S("2")]], explanation: "e", ...args }).problems;
+		expect(problems({ rows: [[S("1"), S("2")], [S("3")]] })).toEqual(["row 2: every row needs the same 2 cells"]);
+		expect(problems({ rows: [[{ answers: ["2**"] }, { answers: ["1"], given: "x" }]] })).toEqual([
+			`row 1, column 1: answer "2**": ${MQ.checkKey("2**")}`,
+			"row 1, column 2: give either answers (an input) or given (a value shown filled in)",
+			"grid needs at least two input cells; a single value is a short question",
+		]);
+		expect(problems({ rowLabels: ["a"] })).toEqual([`a matrix has no labels; use layout "table" to label rows or columns`]);
+		expect(problems({ layout: "table" })).toEqual([`a table needs rowLabels or colLabels; use layout "matrix" for an unlabelled vector or matrix`]);
+		expect(problems({ layout: "table", colLabels: ["only one"] })).toEqual(["colLabels needs 2 non-empty labels, one per column"]);
+	});
+
+	test("an order needs 3–8 distinct items; a match keys each item to a choice it copies", () => {
+		expect(validateQuestion({ type: "order", prompt: "p", sequence: ["map", "reduce"], explanation: "e" }).problems).toEqual(["order needs 3–8 non-empty items in sequence (two items are an mcq)"]);
+		expect(validateQuestion({ type: "order", prompt: "p", sequence: ["map", "map ", "reduce"], explanation: "e" }).problems).toEqual(["order items must be distinct"]);
+		const match = { type: "match" as const, prompt: "Kind of each stage?", choices: ["Estimator", "Transformer"], explanation: "e" };
+		expect(validateQuestion({ ...match, items: [{ text: "IDF", answer: "Estimator" }, { text: "Tokenizer", answer: " Transformer" }] }).question).toEqual({
+			...match,
+			items: [{ text: "IDF", answer: 0 }, { text: "Tokenizer", answer: 1 }],
+		});
+		expect(validateQuestion({ ...match, items: [{ text: "IDF", answer: "Estimator" }, { text: "Tokenizer", answer: "Transformers" }] }).problems).toEqual([
+			`item 2: answer "Transformers" must copy one of the choices exactly`,
+		]);
+	});
+
+	test("a match is verified as the select-all question of its pairings, after a check's setup", () => {
+		const match: MatchQuestion = { type: "match", prompt: "Kind of each stage?", choices: ["Estimator", "Transformer"], items: [{ text: "IDF", answer: 0 }, { text: "Tokenizer", answer: 1 }], explanation: "IDF learns." };
+		const [{ mcq }] = mcqItems(match) as [{ mcq: Extract<Question, { type: "mcq" }> }];
+		expect(mcq.options).toEqual([
+			{ text: "IDF → Estimator", correct: true },
+			{ text: "IDF → Transformer", correct: false },
+			{ text: "Tokenizer → Estimator", correct: false },
+			{ text: "Tokenizer → Transformer", correct: true },
+		]);
+		expect(mcq.prompt).toStartWith("Kind of each stage?\n\nEvery item below takes exactly one of the choices");
+		expect(mcq.explanation).toBe("IDF learns.");
+		const parts = mcqItems({ type: "parts", prompt: "Setup.", parts: [{ type: "short", prompt: "n?", answers: ["1"], explanation: "e" }, match] });
+		expect(parts.map(({ label, mcq }) => [label, mcq.prompt.split("\n\n").slice(0, 2)])).toEqual([["(b)", ["Setup.", "Kind of each stage?"]]]);
 	});
 
 	test("repairs doubly-escaped newlines in rendered text, keeping LaTeX and code", () => {
@@ -196,5 +257,31 @@ describe("gradeAnswer", () => {
 		expect(gradeAnswer("c1", pipeline, free, at)).toBeUndefined();
 		const single: Question = { type: "short", prompt: "p", answers: ["1/2"], explanation: "e" };
 		expect(gradeAnswer("c1", single, { type: "short", input: "0.5" }, at)).toEqual({ type: "short", input: "0.5", correct: true, at });
+	});
+
+	test("grades a grid per cell, an order by position, and a match per item", () => {
+		const grid = validateQuestion({
+			type: "grid", prompt: "$X'X$ with a given trace", layout: "table", rowLabels: ["row 1", "row 2"], colLabels: ["1", "2"],
+			rows: [[{ answers: ["S_{22}"] }, { answers: ["S_{23}", "S_{32}"] }], [{ given: "$S_{23}$" }, { answers: ["S_{33}"] }]], explanation: "e",
+		}).question!;
+		const graded = gradeAnswer("g", grid, { type: "grid", inputs: [["S_22", "S_32"], ["typed into a given cell", " "]] }, at) as AutoResponse & { at: string };
+		expect(graded).toEqual({ type: "grid", inputs: [["S_22", "S_32"], ["", " "]], marks: [[true, true], [true, false]], correct: false, at });
+		expect(autoVerdict(grid as GridQuestion, graded)).toBe("partial");
+		expect(gradeAnswer("g", grid, { type: "grid", inputs: [["S_22", "S_23"], ["", "S_33"]] }, at)).toMatchObject({ correct: true });
+		expect(gradeAnswer("g", grid, { type: "grid", inputs: [["S_22", "S_23"]] }, at)).toBeUndefined();
+		expect(gradeAnswer("g", grid, { type: "grid", inputs: [["S_22", "S_23"], ["", 3]] } as never, at)).toBeUndefined();
+
+		const order: Question = { type: "order", prompt: "p", sequence: ["map", "shuffle", "reduce"], explanation: "e" };
+		expect(gradeAnswer("o", order, { type: "order", order: [0, 1, 2] }, at)).toEqual({ type: "order", order: [0, 1, 2], correct: true, at });
+		expect(gradeAnswer("o", order, { type: "order", order: [0, 2, 1] }, at)).toMatchObject({ correct: false });
+		for (const bad of [[0, 1], [0, 1, 1], [0, 1, 3]]) expect(gradeAnswer("o", order, { type: "order", order: bad }, at)).toBeUndefined();
+
+		const match: MatchQuestion = { type: "match", prompt: "p", choices: ["Estimator", "Transformer"], items: [{ text: "IDF", answer: 0 }, { text: "Tokenizer", answer: 1 }], explanation: "e" };
+		const partly = gradeAnswer("m", match, { type: "match", selected: [0, null] }, at) as AutoResponse & { at: string };
+		expect(partly).toEqual({ type: "match", selected: [0, null], correct: false, at });
+		expect(autoVerdict(match, partly)).toBe("partial");
+		expect(autoVerdict(match, gradeAnswer("m", match, { type: "match", selected: [1, 0] }, at) as AutoResponse)).toBe("incorrect");
+		expect(gradeAnswer("m", match, { type: "match", selected: [0, 1] }, at)).toMatchObject({ correct: true });
+		for (const bad of [[0], [0, 2]]) expect(gradeAnswer("m", match, { type: "match", selected: bad }, at)).toBeUndefined();
 	});
 });

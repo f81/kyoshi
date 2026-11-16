@@ -8,7 +8,7 @@ QuestionView ──useNotebookActions().respond(cellId, payload)──▶ App.ts
        └─ http.ts ─▶ TurnRunner.answer(cellId, payload)          src/server/turns.ts
             1. wait out modeChange          (a mode switch owns the idle session)
             2. validate: 404 unknown / not a question, 409 already_answered, 400 type mismatch
-            3. grade (gradeMcq / gradeShort; free stays ungraded), set cell.response
+            3. grade (gradeAnswer; written text stays ungraded)
             4. pendingAnswers++ → await save() → broadcast({type:"cell"}) → pendingAnswers--
             5. checkAnswerBatch(turnId): all questions of that turn answered?
                  → startAnswersTurn: Turn{kind:"answers"} + buildAnswersMessage → connection.prompt("[kyoshi] The learner answered…")
@@ -40,13 +40,11 @@ Not implemented; constraints from the current architecture:
 
 ## New question type (extends the `question` kind)
 
-The answer payload union is written out in four places: `TurnRunner.answer`, `api.ts postResponse`, `actions.tsx` and `App.tsx`. Update all four. Better: introduce one exported `AnswerPayload` type in `src/shared/cells/question.ts` the first time you touch them.
+The answer payload is one exported type, `QuestionAnswer` (`InputAnswer` per input), in `src/shared/cells/question.ts`, used by `TurnRunner.answer`, `api.ts postResponse`, `actions.tsx` and `App.tsx`. An auto-graded input joins `AutoItem` and `AutoResponse`, and so works standalone and as a `parts` part with no extra wiring.
 
-1. `src/shared/cells/question.ts`: add variants to `Question` and `QuestionResponse`; extend `questionModel.toMarkdown` and `responseSummary`.
-2. `src/shared/grading/index.ts`: `QuestionArgs`, `validateQuestion` (problems list + build the `Question`), and a grader if auto-graded. Watch for fields that don't get copied into the built question.
-3. Agent contract: `POSE_QUESTION_PARAMETERS` in `src/server/tools.ts` (enum + fields) is exposed through MCP for every configured ACP agent. Describe the type in both teacher prompts.
-4. `TurnRunner.answer`: add a payload branch. `buildAnswersMessage`: add a summary line for the type.
-5. `web/src/cells/question/QuestionView.tsx`: add a `XBody` component, a branch in `QuestionView`, and the label in the `section-label` ternary. Put styles in `question.css`.
-6. Tests: `grading.test.ts` (validation + grading boundaries); `turns.test.ts` (answer → response + answers-turn message).
-
-> Known issue (2026-11): `validateQuestion` builds `short` questions without copying `log`, so `gradeShort` always uses the default base and the view's preview always uses `Math.E`. Fix it when touching question validation.
+1. `src/shared/cells/question.ts`: add the question shape to `AutoItem` (or `Question`), its payload to `InputAnswer`, its graded form to `AutoResponse`; extend `autoVerdict` if it can be partly right, `repairQuestionText`, `keyLines` (export), `givenText` (answer summary), and `mcqItems` if it is a pick the blind verifier must check.
+2. `src/shared/grading/index.ts`: `QuestionArgs`, a `readItem` branch (problems list + build the item; watch for fields that don't get copied), and a `gradeInput` branch that returns `undefined` for a payload of the wrong shape.
+3. Agent contract: `ITEM_PROPERTIES` and the type enums in `src/server/tools.ts` (exposed through MCP for every configured ACP agent). Describe the type, and when to choose it, in both teacher prompts.
+4. `describeAnswer` in `src/server/turns.ts`: the summary line(s) the agent receives.
+5. `web/src/cells/question/QuestionView.tsx`: an input component dispatched from `ItemInput`, plus `typeLabel`, `emptyAnswer` and `blankNote` branches; styles in `question.css`.
+6. Tests: `grading.test.ts` (validation + grading boundaries); `turns.test.ts` (answer → response + answers-turn message, verifier payload for picks); `store.test.ts` export sample.
