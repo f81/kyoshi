@@ -12,9 +12,35 @@ export interface OpenSource {
 	fragment?: string;
 }
 
-/** `source` null means browsing workspace files. */
+export type SourcePaneTab = "file" | "sources";
+
+/** `source` null means browsing workspace files (`tab` is then "sources"). */
 export interface SourcePaneState {
 	source: OpenSource | null;
+	tab: SourcePaneTab;
+}
+
+const STATE_KEY = "kyoshi.preview";
+
+/** The pane as last left in this browser, or null when it was closed. */
+export function savedSourcePane(): SourcePaneState | null {
+	try {
+		const saved: unknown = JSON.parse(localStorage.getItem(STATE_KEY) ?? "null");
+		if (!saved || typeof saved !== "object") return null;
+		const { source, tab } = saved as { source?: { path?: unknown; fragment?: unknown } | null; tab?: unknown };
+		const open: OpenSource | null =
+			source && typeof source === "object" && typeof source.path === "string" && source.path
+				? { path: source.path, ...(typeof source.fragment === "string" ? { fragment: source.fragment } : {}) }
+				: null;
+		return { source: open, tab: open && tab === "file" ? "file" : "sources" };
+	} catch { return null; }
+}
+
+export function saveSourcePane(state: SourcePaneState | null): void {
+	try {
+		if (state) localStorage.setItem(STATE_KEY, JSON.stringify(state));
+		else localStorage.removeItem(STATE_KEY);
+	} catch { /* Storage may be disabled. */ }
 }
 
 function parseLineFragment(fragment?: string): { a: number; b: number } | null {
@@ -120,23 +146,25 @@ export function SourcePane({
 	state,
 	onClose,
 	onOpen,
+	onTab,
 }: {
 	state: SourcePaneState;
 	onClose: () => void;
 	onOpen: (path: string) => void;
+	onTab: (tab: SourcePaneTab) => void;
 }) {
 	const source = state.source;
-	const [tab, setTab] = useState<"file" | "sources">(source ? "file" : "sources");
+	const tab = source ? state.tab : "sources";
 	const [finder, setFinder] = useState<FinderState>(() => (source ? revealInFinder(initialFinderState, source.path) : initialFinderState));
 	const [list, setList] = useState<SourceList | null>(null);
 	const [listError, setListError] = useState(false);
 	const [attempt, setAttempt] = useState(0);
 
+	// Opening a file (not a tab switch) reveals it in the finder.
 	useEffect(() => {
-		setTab(state.source ? "file" : "sources");
-		const path = state.source?.path;
+		const path = source?.path;
 		if (path) setFinder((f) => revealInFinder(f, path));
-	}, [state]);
+	}, [source]);
 
 	useEffect(() => {
 		let alive = true;
@@ -168,7 +196,7 @@ export function SourcePane({
 					<button
 						type="button"
 						className={`source-pane-tab ${tab === "sources" ? "source-pane-tab-active" : ""}`}
-						onClick={() => setTab("sources")}
+						onClick={() => onTab("sources")}
 					>
 						Workspace files
 					</button>
@@ -176,7 +204,7 @@ export function SourcePane({
 						<button
 							type="button"
 							className={`source-pane-tab ${tab === "file" ? "source-pane-tab-active" : ""}`}
-							onClick={() => setTab("file")}
+							onClick={() => onTab("file")}
 						>
 						Open file
 					</button>

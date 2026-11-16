@@ -13,7 +13,7 @@ import { NotebookActionsContext } from "./actions";
 import { AskAnchor, rootIdOf } from "./ask";
 import { Header } from "./components/Header";
 import { LeftRail } from "./components/LeftRail";
-import { SourcePane, type SourcePaneState } from "./components/SourcePane";
+import { SourcePane, savedSourcePane, saveSourcePane, type SourcePaneState, type SourcePaneTab } from "./components/SourcePane";
 import { WorkspacePanes } from "./components/WorkspacePanes";
 import { WorkspaceSettings } from "./components/WorkspaceSettings";
 import { Composer } from "./components/Composer";
@@ -43,7 +43,10 @@ export function App() {
 	const [draft, setDraft] = useState("");
 	const [revisionSubmission, setRevisionSubmission] = useState<RevisionSubmission | null>(null);
 	const composerRef = useRef<MentionInputHandle>(null);
-	const [sourcePane, setSourcePane] = useState<SourcePaneState | null>(null);
+	// App outlives notebook switches, so the pane follows the learner across
+	// notebooks; localStorage carries it across reloads.
+	const [sourcePane, setSourcePane] = useState<SourcePaneState | null>(savedSourcePane);
+	useEffect(() => saveSourcePane(sourcePane), [sourcePane]);
 	const [settingsOpen, setSettingsOpen] = useState(false);
 	const notebookRef = useRef<HTMLElement>(null);
 	const nearBottom = useRef(true);
@@ -85,13 +88,14 @@ export function App() {
 	const { notebook, upsertCell, setTeachingMode, modeSaving, modeError, agent, agentError, setAgent, refreshAgent } = useNotebook(id);
 
 	const openSource = useCallback((path: string, fragment?: string) => {
-		setSourcePane({ source: { path, fragment } });
+		setSourcePane({ source: { path, fragment }, tab: "file" });
 	}, []);
 	const browseSources = useCallback(() => {
-		setSourcePane({ source: null });
+		setSourcePane({ source: null, tab: "sources" });
 		setRailOpen(false);
 	}, []);
 	const closeSourcePane = useCallback(() => setSourcePane(null), []);
+	const setSourceTab = useCallback((tab: SourcePaneTab) => setSourcePane((pane) => pane && { ...pane, tab }), []);
 
 	useEffect(() => {
 		let alive = true;
@@ -381,7 +385,7 @@ export function App() {
 						onBrowseSources={browseSources}
 						onClose={() => setRailOpen(false)}
 						open={railOpen}
-					/>} navigationCollapsed={railCollapsed} preview={sourcePane ? <SourcePane state={sourcePane} onClose={closeSourcePane} onOpen={openSource} /> : null}>
+					/>} navigationCollapsed={railCollapsed} preview={sourcePane ? <SourcePane state={sourcePane} onClose={closeSourcePane} onOpen={openSource} onTab={setSourceTab} /> : null}>
 					<main className="notebook-main" ref={notebookRef} onScroll={(event) => {
 						const pane = event.currentTarget;
 						nearBottom.current = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 200;
