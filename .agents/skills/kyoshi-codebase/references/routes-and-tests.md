@@ -13,8 +13,8 @@ Every non-GET request needs an `Origin` whose host matches `Host`. `Host` must b
 | POST | `/api/notebooks` | create notebook → 201 |
 | GET | `/api/notebooks/:id` | load notebook |
 | PATCH | `/api/notebooks/:id` | `{title?, teachingMode?}` → `TurnRunner.updateMetadata` (mode change replaces the agent session) |
-| DELETE | `/api/notebooks/:id` | 409 if busy; kills agent, removes json/md/session record → 204 |
-| POST | `/api/notebooks/:id/prompt` | `{text, parentId?, quote?}` → `startPrompt` → 202 `{turnId}`; 409 `agent_not_configured` with no agent |
+| DELETE | `/api/notebooks/:id` | 409 if busy; kills agent, removes json/md/session record/attachments → 204 |
+| POST | `/api/notebooks/:id/prompt` | `{text, parentId?, quote?, attachments?:[{name,mimeType,data}]}` → `startPrompt` (stores files in `.kyoshi/attachments/<id>/`) → 202 `{turnId}`; 409 `agent_not_configured` with no agent |
 | POST | `/api/notebooks/:id/abort` | abort running turn → 204 |
 | POST | `/api/notebooks/:id/cells/:cellId/response` | question answer → `TurnRunner.answer` → updated cell |
 | GET | `/api/notebooks/:id/events` | SSE: `snapshot`, then `ServerEvent`s, `: ping` every 15 s |
@@ -24,6 +24,7 @@ Every non-GET request needs an `Origin` whose host matches `Host`. `Host` must b
 | GET | `/api/sources` | workspace file list `{path, size, modified}` (skips dotfiles, node_modules; max 5000) |
 | GET | `/api/sources/raw?path=` | raw file with sandbox CSP (HTML as text/plain attachment; PDF unsandboxed, see KYOSHI_PLAN.md) |
 | GET | `/api/sources/assets/<path>` | asset types only, for sandboxed HTML previews |
+| GET | `/api/attachments/<nbId>/<file>` | stored prompt attachment (same CSP/type handling as assets) |
 
 ## ServerEvent (`src/shared/types.ts`)
 
@@ -44,7 +45,7 @@ MCP stdio requests reach a bearer-protected loopback handler, then `runHostTool`
 | `store.test.ts` | Markdown export shape (per kind via `cellModels`), json+md round trip, legacy defaults, malformed files, delete |
 | `outline.test.ts` | headings outside fences, thread exclusion, `threadCount` |
 | `grading.test.ts` | MQ grammar, `gradeMcq`/`gradeShort`, `validateQuestion` |
-| `acp.test.ts` | real child stdio/MCP, capabilities, session replay, cancel/exit/auth, file containment, tool errors |
+| `acp.test.ts` | real child stdio/MCP, capabilities, session replay, cancel/exit/auth, file containment, tool errors, prompt attachments (stored files, image/resource_link blocks, paths in text) |
 | `obsidian.test.ts` | source-pane wikilinks/embeds/frontmatter |
 | `file-tree.test.ts` | file-finder tree: folders first, natural order, in-place expansion, sort keys |
 | `turns.test.ts` | `FakeAgent` replaying frames (incl. `host_tool_call`) into `TurnRunner`; content splitting; answers turn; mode-change races |

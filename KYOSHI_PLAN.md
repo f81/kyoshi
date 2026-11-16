@@ -93,6 +93,7 @@ test/**                     # bun tests + fixtures
     config.json    # {"version":1,"model":null,"thinking":"medium","port":4777,"agentCommand":null}
     notebooks/     # <id>.json (source of truth) + <id>.md (export)
     sessions/      # <notebookId>/acp-session.json identifies the agent-owned conversation
+    attachments/   # <notebookId>/<a_id>.<ext>: files pasted or dropped into the composer (created on first use)
   ```
   - It is idempotent: it creates only what is missing and never overwrites `config.json`, except that `--agent "<command>"` replaces the command of an existing config (other fields kept). An invalid `--agent` command fails before anything is written.
   - It prints `Initialized kyoshi workspace in <abs>/.kyoshi` or `Kyoshi workspace already exists at <abs>/.kyoshi`, and exits 0.
@@ -337,7 +338,7 @@ Structural validation (`validateQuestion`) cannot catch a key or explanation tha
   - A malformed file is skipped with a stderr warning naming it, and is never deleted.
 - `createNotebook()` sets the title to `Untitled notebook`.
 - `saveNotebook(nb)` writes `<id>.json.tmp` and then renames it over `<id>.json` (2-space JSON). It also rewrites `<id>.md`.
-- `deleteNotebook(id)` kills the notebook's agent, then removes `<id>.json`, `<id>.md` and `sessions/<id>/`.
+- `deleteNotebook(id)` kills the notebook's agent, then removes `<id>.json`, `<id>.md`, `sessions/<id>/` and `attachments/<id>/`.
 
 **`renderNotebookMarkdown(nb)`** produces Obsidian-readable markdown that mcpq can parse:
 - Frontmatter `title:`.
@@ -381,7 +382,8 @@ Structural validation (`validateQuestion`) cannot catch a key or explanation tha
 | `GET /api/notebooks/:id` | `Notebook` or 404 |
 | `PATCH /api/notebooks/:id` | `{title}` 1-120 chars, else 400 → meta |
 | `DELETE /api/notebooks/:id` | 204; 409 while a turn is running |
-| `POST /api/notebooks/:id/prompt` | `{text (1-20000 chars), parentId?, quote?:{cellId,text}}` → 202 `{turnId}`; 400 if a referenced cell is unknown; 409 `turn_running` or `agent_not_configured`; 502 `agent_start_failed: <msg>` |
+| `POST /api/notebooks/:id/prompt` | `{text (0-20000 chars; ≥1 without attachments), parentId?, quote?:{cellId,text}, attachments?:[{name,mimeType,data(base64)}]}` → 202 `{turnId}`; 400 for bad/oversized attachments (max 10, 20 MB each, 50 MB total) or an unknown referenced cell; 409 `turn_running` or `agent_not_configured`; 502 `agent_start_failed: <msg>` |
+| `GET /api/attachments/:notebookId/:file` | a stored prompt attachment, with the same sandbox CSP/type handling as `/api/sources/assets` |
 | `POST /api/notebooks/:id/abort` | 204 |
 | `POST /api/notebooks/:id/cells/:cellId/response` | `{type:"mcq",selected:number[]}` \| `{type:"short",input}` \| `{type:"grid",inputs:string[][]}` \| `{type:"order",order:number[]}` \| `{type:"match",selected:(number\|null)[]}` \| `{type:"free",text}` \| `{type:"parts",answers:(one of the others per part)[]}` → updated cell; 400 `payload does not match question` |
 | `GET /api/notebooks/:id/events` | SSE: `snapshot` first, then `ServerEvent`s as `data: <json>\n\n`; `: ping` every 15 s |
@@ -520,7 +522,8 @@ Neither teaching mode requires agent-private subagents or a `task` tool. Noteboo
 - Without an anchor, cells append at the end. The view auto-scrolls only if it was already within 200px of the bottom.
 
 **Composer:**
-- Message field (plain-text contenteditable): Enter sends, Shift+Enter inserts a newline. Paste, drop and copy are plain text; copy/cut of a chip copies its `@"path"` reference. Undo/redo are handled by the field.
+- Message field (plain-text contenteditable): Enter sends, Shift+Enter inserts a newline. Pasted/dropped text is plain text; copy/cut of a chip copies its `@"path"` reference. Undo/redo are handled by the field.
+- Attachments: pasting files (screenshots, copied images, copied Finder files) or dropping files anywhere on the window attaches them to the draft instead of inserting text; a window-wide file drag outlines the composer with "Drop files to attach". Pending files show above the input (image thumbnails, otherwise name + size chips) with a remove button; at most 10 files, 20 MB each, refused files explain why. A message may be attachments alone. On send the server stores each file under `.kyoshi/attachments/<notebookId>/` and records `{name, mimeType, size, path}` on the prompt cell, which shows images as thumbnails and other files as chips, both opening the stored file; the Markdown export links them relative to `notebooks/`. The agent always gets each file's name, type and absolute path appended to the message text, so any agent with file tools can read it; PNG/JPEG/GIF/WebP images also travel as ACP `image` blocks when the agent advertises `promptCapabilities.image`, everything else as `resource_link` blocks with a `file://` URI. Slash commands keep their text verbatim and carry only the blocks.
 - Type a standalone `@` to search the workspace's existing `/api/sources` list by filename or path (case-insensitive, including abbreviated paths). Show filenames with their directories so duplicates are distinguishable; report loading, empty, failed, and truncated lists. The picker renders below the empty-state composer and above the docked composer, with a bounded, independently scrolling result list.
 - Up/Down navigate; Enter or Tab inserts the selected file without submitting; Escape closes only the picker. Mouse selection retains input focus. Shift+Enter still inserts a newline; email addresses and completed references do not open the picker. The active row inverts (background `--strong`, text `--background`, filename at weight 600) so keyboard selection is unmistakable; forced-colors mode maps it to `Highlight`/`HighlightText`.
 - Slash commands: agents may advertise commands with ACP `available_commands_update` (during `session/new`/`session/load` or any time after; each update replaces the list). `AcpProcess` keeps the latest list, `AgentStatus.commands` exposes `{name, description, hint?}`, and each update re-broadcasts the `agent` event. A `/` at the very start of the draft, with the caret still in the command name, opens the same picker listing matching commands (name prefix, then name substring), with the input hint beside the name and the description below; Enter/Tab inserts `/name `, and Enter on an already fully typed name sends it. A leading `/` matching no command is ordinary text. Commands are not offered while revising a cell in place (the request is wrapped in edit instructions). Sending is ordinary `session/prompt` text: a message whose first token names an advertised command goes verbatim, and on a fresh session the teaching prompt and notebook context wait for the first non-command message. The prompt and the agent's reply appear as a normal prompt cell and lesson content.

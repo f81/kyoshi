@@ -1,4 +1,5 @@
 /** Turn runner: folds agent events into notebook cells and coordinates learner turns. */
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { gradeAnswer } from "../shared/grading/index.ts";
 import {
@@ -12,6 +13,7 @@ import {
 	type QuestionCell,
 	type QuestionPart,
 } from "../shared/cells/question.ts";
+import type { PromptAttachment } from "../shared/cells/prompt.ts";
 import { repairEscapedNewlines } from "../shared/cells/markdown.ts";
 import type { TensorCell } from "../shared/cells/tensor.ts";
 import {
@@ -32,7 +34,7 @@ import {
 } from "../shared/types.ts";
 import { AcpProcess } from "./acp.ts";
 import { AGENT_NOT_CONFIGURED } from "../shared/workspace-agent.ts";
-import type { HostToolCall, HostToolResult, PromptOutcome, RpcAgentState, RpcFrame, RpcModel } from "./agent.ts";
+import type { HostToolCall, HostToolResult, PromptFile, PromptOutcome, RpcAgentState, RpcFrame, RpcModel } from "./agent.ts";
 import { TOOL_DEFS, runHostTool } from "./tools.ts";
 import { normalizeNotebook, type NotebookStore } from "./store.ts";
 import { verifyMcq } from "./mcq-verifier.ts";
@@ -49,7 +51,7 @@ export class TurnError extends Error {
 type AgentConnection = {
 	dead: boolean;
 	start(): Promise<void>;
-	prompt(message: string): Promise<PromptOutcome>;
+	prompt(message: string, files?: PromptFile[]): Promise<PromptOutcome>;
 	abort(): void;
 	onEvent(fn: (frame: RpcFrame) => void): void;
 	onHostToolCall(fn: (call: HostToolCall) => Promise<HostToolResult>): void;
@@ -64,6 +66,15 @@ type AgentConnection = {
 };
 
 export type AgentPatch = { model?: AgentModelRef; thinking?: string; fast?: boolean };
+
+/** An uploaded file before it is stored under `.kyoshi/attachments/<notebookId>/`. */
+export type UploadedFile = { name: string; mimeType: string; data: Uint8Array };
+
+/** Stored attachment names keep a short, safe extension so viewers infer the type. */
+function attachmentExtension(name: string): string {
+	const ext = path.extname(name).toLowerCase();
+	return /^\.[a-z0-9]{1,10}$/.test(ext) ? ext : "";
+}
 
 const HOST_TOOL_NAMES = new Set(TOOL_DEFS.map((t) => t.name));
 
@@ -291,7 +302,7 @@ export class TurnRunner {
 		}, 1000);
 	}
 
-	async startPrompt(input: { text: string; parentId?: CellId; quote?: { cellId: CellId; text: string } }): Promise<{
+	async startPrompt(input: { text: string; parentId?: CellId; quote?: { cellId: CellId; text: string }; files?: UploadedFile[] }): Promise<{
 		turnId: string;
 	}> {
 		if (this.busy) throw new TurnError(409, "turn_running");
@@ -315,6 +326,21 @@ export class TurnRunner {
 		this.turn = turn;
 		this.notebook.turns[turn.id] = turn;
 
+		const attachments: PromptAttachment[] = (input.files ?? []).map((file) => ({
+			name: file.name,
+			mimeType: file.mimeType,
+			size: file.data.byteLength,
+			path: `attachments/${this.notebook.id}/${newId("a_")}${attachmentExtension(file.name)}`,
+		}));
+		const files: PromptFile[] = attachments.map((a) => ({ name: a.name, mimeType: a.mimeType, size: a.size, path: path.resolve(this.opts.kyoshiDir, a.path) }));
+		try {
+			if (files.length > 0) await mkdir(path.dirname(files[0]!.path), { recursive: true });
+			await Promise.all(files.map((file, i) => writeFile(file.path, input.files![i]!.data)));
+		} catch (error) {
+			await this.finishTurn({ status: "error", error: `Couldn't save attachments: ${errorMessage(error)}` });
+			throw error;
+		}
+
 		let cell: Cell | undefined;
 		let message = input.text;
 		if (target && input.quote) {
@@ -330,9 +356,10 @@ export class TurnRunner {
 				parentId: input.parentId,
 				kind: "prompt",
 				text: input.text,
+				...(attachments.length > 0 ? { attachments } : {}),
 			};
 			this.notebook.cells.push(cell);
-			if (this.notebook.title === "Untitled notebook") this.notebook.title = titleFromText(input.text);
+			if (this.notebook.title === "Untitled notebook") this.notebook.title = titleFromText(input.text || attachments[0]!.name);
 		}
 
 		await this.save();
@@ -349,14 +376,14 @@ export class TurnRunner {
 		}
 
 		if (this.revision?.aborted) await this.finishTurn({ status: "aborted" });
-		else void this.runPrompt(connection, message);
+		else void this.runPrompt(connection, message, files);
 		return { turnId: turn.id };
 	}
 
-	private async runPrompt(connection: AgentConnection, message: string): Promise<void> {
+	private async runPrompt(connection: AgentConnection, message: string, files: PromptFile[] = []): Promise<void> {
 		let outcome: PromptOutcome;
 		try {
-			outcome = await connection.prompt(message);
+			outcome = await connection.prompt(message, files);
 		} catch (error) {
 			await this.finishTurn({ status: "error", error: error instanceof Error ? error.message : String(error) });
 			return;

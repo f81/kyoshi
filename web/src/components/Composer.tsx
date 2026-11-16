@@ -1,11 +1,12 @@
 /** The composer: Enter sends, Shift+Enter newline; the input grows with
- * its content and shows picked files as filename chips; while a turn runs
+ * its content and shows picked files as filename chips; pasted images and
+ * files dropped anywhere on the window attach to the draft; while a turn runs
  * Send becomes Stop (/abort); a 409 shows `Kyoshi is still answering`
  * inline; quoted asks revise a cell in place;
  * parent-only anchors continue older threads. The agent toolbar sits
  * under the input. The draft is owned by the caller so the empty
  * state can prefill it. */
-import { useLayoutEffect, useState, type KeyboardEvent, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type RefObject } from "react";
 import { ArrowUp, Square, X } from "lucide-react";
 import type { AgentStatus, CellId } from "@shared/types";
 import { AGENT_NOT_CONFIGURED } from "@shared/workspace-agent";
@@ -13,6 +14,7 @@ import { postAbort, postPrompt } from "../api";
 import { type AskAnchor } from "../ask";
 import { AgentControls } from "./AgentControls";
 import type { RevisionSubmission } from "../cells/CellRevision";
+import { AttachmentTile, usePendingFiles } from "./Attachments";
 import { useFileMentions } from "./FileMentions";
 import { MentionInput, type MentionInputHandle } from "./MentionInput";
 import { MentionText } from "./SourceMentions";
@@ -59,6 +61,66 @@ export function Composer({
 	// Revisions wrap the request in edit instructions, so commands could never reach the agent there.
 	const commands = anchor?.quote ? [] : agent?.commands ?? [];
 	const mentions = useFileMentions(text, inputRef, commands);
+	const pending = usePendingFiles();
+	const [dropping, setDropping] = useState(false);
+
+	const attach = (files: File[]) => {
+		setConflict(false);
+		setSendError(pending.add(files));
+		inputRef.current?.focus({ preventScroll: true });
+	};
+	const attachRef = useRef(attach);
+	attachRef.current = attach;
+
+	// Files dragged anywhere over the window attach to the draft instead of
+	// navigating away. Capture runs before the input's own text drop handling.
+	useEffect(() => {
+		let depth = 0;
+		const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files");
+		const enter = (e: DragEvent) => {
+			if (!hasFiles(e)) return;
+			depth++;
+			setDropping(true);
+		};
+		const over = (e: DragEvent) => {
+			if (!hasFiles(e)) return;
+			e.preventDefault();
+			e.dataTransfer!.dropEffect = "copy";
+		};
+		const leave = (e: DragEvent) => {
+			if (!hasFiles(e)) return;
+			depth = Math.max(0, depth - 1);
+			if (depth === 0) setDropping(false);
+		};
+		const drop = (e: DragEvent) => {
+			if (!hasFiles(e)) return;
+			e.preventDefault();
+			e.stopPropagation();
+			depth = 0;
+			setDropping(false);
+			const files = [...(e.dataTransfer?.files ?? [])];
+			if (files.length > 0) attachRef.current(files);
+		};
+		window.addEventListener("dragenter", enter, true);
+		window.addEventListener("dragover", over, true);
+		window.addEventListener("dragleave", leave, true);
+		window.addEventListener("drop", drop, true);
+		return () => {
+			window.removeEventListener("dragenter", enter, true);
+			window.removeEventListener("dragover", over, true);
+			window.removeEventListener("dragleave", leave, true);
+			window.removeEventListener("drop", drop, true);
+		};
+	}, []);
+
+	// Pasted files (screenshots, copied images or Finder files) attach rather than paste as text.
+	const onPasteCapture = (e: ClipboardEvent<HTMLDivElement>) => {
+		const files = [...e.clipboardData.files];
+		if (files.length === 0) return;
+		e.preventDefault();
+		e.stopPropagation();
+		attach(files);
+	};
 
 	// Typing a reply to an anchor should not need an extra click.
 	useLayoutEffect(() => {
@@ -67,19 +129,22 @@ export function Composer({
 
 	const send = async () => {
 		const body = text.trim();
-		if (!body || running || busy || modeSaving) return;
+		if ((!body && pending.files.length === 0) || running || busy || modeSaving) return;
 		setBusy(true);
 		setConflict(false);
 		setSendError(null);
 		const revision = anchor?.quote ? { cellId: anchor.quote.cellId, quote: anchor.quote.text, request: body } : null;
 		if (revision) onRevisionSubmission(revision);
 		try {
+			const attachments = pending.files.length > 0 ? await pending.encode() : undefined;
 			await postPrompt(notebookId, {
 				text: body,
 				parentId: anchor?.parentId,
 				quote: anchor?.quote,
+				attachments,
 			});
 			setText("");
+			pending.clear();
 			onClearAnchor();
 			if (revision) onRevisionSubmission(null);
 			if (anchor && !anchor.quote) {
@@ -134,7 +199,8 @@ export function Composer({
 					Saving ADHD mode before your next reply…
 				</div>
 			)}
-			<div className="composer-box">
+			<div className="composer-box" data-dropping={dropping ? "" : undefined} onPasteCapture={onPasteCapture}>
+				{dropping && <div className="composer-drop-label">Drop files to attach</div>}
 				{mentions.menu}
 				{anchor && (
 					<div className="composer-anchor">
@@ -151,6 +217,20 @@ export function Composer({
 						<button type="button" className="icon-btn" aria-label="Cancel question" title="Cancel (Esc)" onClick={onClearAnchor}>
 							<X size={15} />
 						</button>
+					</div>
+				)}
+				{pending.files.length > 0 && (
+					<div className="attachments">
+						{pending.files.map((f) => (
+							<AttachmentTile
+								key={f.id}
+								name={f.file.name || "file"}
+								mimeType={f.file.type}
+								size={f.file.size}
+								src={f.preview}
+								onRemove={() => pending.remove(f.id)}
+							/>
+						))}
 					</div>
 				)}
 				<div className="composer-row">
@@ -177,7 +257,7 @@ export function Composer({
 							className="composer-send"
 							aria-label="Send"
 							title="Send (Enter)"
-							disabled={!text.trim() || busy || modeSaving}
+							disabled={(!text.trim() && pending.files.length === 0) || busy || modeSaving}
 							onClick={() => void send()}
 						>
 							<ArrowUp size={16} />
@@ -193,7 +273,7 @@ export function Composer({
 				/>
 			</div>
 			<div className="composer-hint">
-				<kbd>@</kbd> to mention a file · {commands.length > 0 && <><kbd>/</kbd> for agent commands · </>}<kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · {anchor?.quote ? "revises this cell without adding a thread" : "select text in any cell to clarify it in place"}
+				<kbd>@</kbd> to mention a file · paste or drop files to attach · {commands.length > 0 && <><kbd>/</kbd> for agent commands · </>}<kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · {anchor?.quote ? "revises this cell without adding a thread" : "select text in any cell to clarify it in place"}
 			</div>
 		</div>
 	);

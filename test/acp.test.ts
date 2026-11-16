@@ -298,6 +298,58 @@ describe("ACP prompts", () => {
 			proc.kill();
 		}
 	});
+
+	test("stores pasted files and sends images inline, other files as links, all by path", async () => {
+		const { root } = await workspace();
+		const kyoshiDir = path.join(root, ".kyoshi");
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook();
+		const runner = new TurnRunner({ root, kyoshiDir, config: { agentCommand: COMMAND }, defaults: { model: null, thinking: "off" }, store, notebook });
+		const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+		const pdf = new TextEncoder().encode("%PDF-1.4 fake");
+		try {
+			const { promise: finished, resolve } = Promise.withResolvers<void>();
+			const unsubscribe = runner.subscribe((event) => {
+				if (event.type === "turn" && event.turn.status !== "running") {
+					unsubscribe();
+					resolve();
+				}
+			});
+			await runner.startPrompt({
+				text: "",
+				files: [
+					{ name: "screenshot.png", mimeType: "image/png", data: png },
+					{ name: "notes.pdf", mimeType: "application/pdf", data: pdf },
+				],
+			});
+			await finished;
+
+			const prompt = (await store.loadNotebook(notebook.id))?.cells.find((cell) => cell.kind === "prompt");
+			if (prompt?.kind !== "prompt") throw new Error("no prompt cell");
+			expect(prompt.text).toBe("");
+			expect(prompt.attachments?.map((a) => [a.name, a.mimeType, a.size])).toEqual([
+				["screenshot.png", "image/png", png.byteLength],
+				["notes.pdf", "application/pdf", pdf.byteLength],
+			]);
+			const [image, doc] = prompt.attachments!.map((a) => path.join(kyoshiDir, a.path));
+			expect(new Uint8Array(await readFile(image!))).toEqual(png);
+			expect(await readFile(doc!, "utf8")).toBe("%PDF-1.4 fake");
+
+			const { sessionId } = await readRecord(path.join(kyoshiDir, "sessions", notebook.id));
+			const stored = JSON.parse(await readFile(path.join(root, ".kyoshi", "fake-acp", `${sessionId}.json`), "utf8")) as {
+				turns: { prompt: string; attachments: unknown[] }[];
+			};
+			const turn = stored.turns[0]!;
+			expect(turn.prompt).toContain(`- screenshot.png (image/png): ${image}`);
+			expect(turn.prompt).toContain(`- notes.pdf (application/pdf): ${doc}`);
+			expect(turn.attachments).toEqual([
+				{ type: "image", mimeType: "image/png", uri: `file://${image}`, bytes: png.byteLength },
+				{ type: "resource_link", name: "notes.pdf", mimeType: "application/pdf", uri: `file://${doc}`, size: pdf.byteLength },
+			]);
+		} finally {
+			await runner.closeAgent();
+		}
+	});
 });
 
 describe("MCP bridge", () => {

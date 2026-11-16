@@ -22,7 +22,7 @@ type FakeSession = {
 	model: Model;
 	thinking: string;
 	fast: boolean;
-	turns: { prompt: string; output: string }[];
+	turns: { prompt: string; output: string; attachments?: unknown[] }[];
 };
 
 const sessions = new Map<string, FakeSession>();
@@ -356,7 +356,12 @@ async function runPrompt(params: acp.PromptRequest, client: acp.AgentContext): P
 		}
 	}
 
-	session.turns.push({ prompt: text, output });
+	const attachments = params.prompt.flatMap((block): unknown[] => {
+		if (block.type === "image") return [{ type: block.type, mimeType: block.mimeType, uri: block.uri, bytes: Buffer.from(block.data, "base64").byteLength }];
+		if (block.type === "resource_link") return [{ type: block.type, name: block.name, mimeType: block.mimeType, uri: block.uri, size: block.size }];
+		return [];
+	});
+	session.turns.push({ prompt: text, output, ...(attachments.length > 0 ? { attachments } : {}) });
 	await persist(session);
 	await stream(output);
 	return { stopReason: "end_turn" };
@@ -380,7 +385,7 @@ const app = agent({ name: "fake-acp" })
 				: undefined,
 			agentCapabilities: {
 				loadSession: true,
-				promptCapabilities: { embeddedContext: true },
+				promptCapabilities: { embeddedContext: true, image: true },
 				sessionCapabilities: { close: {} },
 			},
 		};

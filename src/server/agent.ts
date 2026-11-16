@@ -11,6 +11,8 @@ export type RpcFrame = { type: string } & Record<string, unknown>;
 export type HostToolCall = { id: string; toolCallId: string; toolName: string; arguments: unknown };
 export type HostToolResult = { text: string; isError?: boolean };
 export type PromptOutcome = { status: "completed" | "aborted" | "error"; error?: string };
+/** A learner attachment handed to the agent; `path` is absolute. */
+export type PromptFile = { name: string; mimeType: string; size: number; path: string };
 export type RpcModel = {
 	provider: string;
 	id: string;

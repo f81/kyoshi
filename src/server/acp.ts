@@ -6,7 +6,7 @@
  */
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	client as acpClient,
 	methods,
@@ -19,6 +19,7 @@ import type { AgentCommand, TeachingMode } from "../shared/types.ts";
 import type {
 	HostToolCall,
 	HostToolResult,
+	PromptFile,
 	PromptOutcome,
 	RpcAgentState,
 	RpcFrame,
@@ -34,6 +35,17 @@ const CLOSE_TIMEOUT_MS = 5_000;
 const MAX_STDERR_LINES = 50;
 
 const STORED_SESSION_FILE = "acp-session.json";
+
+/** Raster formats image-capable models accept inline; other images travel as links. */
+const INLINE_IMAGE_TYPES: Record<string, true> = { "image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true };
+
+/** Paths in the text reach agents that ignore or cannot accept the attachment blocks. */
+function attachmentList(files: PromptFile[]): string {
+	return [
+		"[kyoshi] The learner attached these files, saved locally; read them by path if their content is not already included:",
+		...files.map((file) => `- ${file.name} (${file.mimeType}): ${file.path}`),
+	].join("\n");
+}
 
 type StoredSession = {
 	version: 1;
@@ -434,8 +446,10 @@ export class AcpProcess {
 		return `ACP agent "${this.options.command}" exited (code ${code})${tail ? `: ${tail}` : "."}`;
 	}
 
-	/** Sends one user turn. New sessions receive the teaching prompt and notebook context first. */
-	async prompt(message: string): Promise<PromptOutcome> {
+	/** Sends one user turn. New sessions receive the teaching prompt and notebook context first.
+	 * Attachments always reach the agent by absolute path in the text; images also go inline
+	 * when the agent advertises image prompts, other files as ACP resource links. */
+	async prompt(message: string, files: PromptFile[] = []): Promise<PromptOutcome> {
 		this.abortBeforePrompt = false;
 		if (this.dead) throw new Error(this.deadMessage());
 		if (this.promptControl) throw new Error("An ACP prompt is already running.");
@@ -450,7 +464,10 @@ export class AcpProcess {
 		// An advertised slash command must reach the agent verbatim; the teaching prompt
 		// waits for the first ordinary message of a fresh session.
 		const command = this.isCommand(message);
-		const text = this.freshSession && !command ? await this.firstPromptText(message) : message;
+		const opening = this.freshSession && !command ? await this.firstPromptText(message) : message;
+		// A command's input must stay verbatim; its files still travel as blocks.
+		const text = files.length > 0 && !command ? `${opening}\n\n${attachmentList(files)}` : opening;
+		const blocks = await Promise.all(files.map((file) => this.fileBlock(file)));
 		if (this.abortBeforePrompt) {
 			this.abortBeforePrompt = false;
 			return { status: "aborted" };
@@ -467,7 +484,7 @@ export class AcpProcess {
 
 		const request = this.conn.agent.request(methods.agent.session.prompt, {
 			sessionId,
-			prompt: [{ type: "text", text }],
+			prompt: [{ type: "text", text }, ...blocks],
 		});
 		const raced = await Promise.race([
 			request.then(
@@ -499,6 +516,15 @@ export class AcpProcess {
 	private isCommand(message: string): boolean {
 		const name = /^\/(\S+)/.exec(message)?.[1];
 		return name !== undefined && this.commands.some((command) => command.name === name);
+	}
+
+	private async fileBlock(file: PromptFile): Promise<acp.ContentBlock> {
+		const uri = pathToFileURL(file.path).href;
+		if (INLINE_IMAGE_TYPES[file.mimeType] && this.capabilities.promptCapabilities?.image) {
+			const data = Buffer.from(await Bun.file(file.path).arrayBuffer()).toString("base64");
+			return { type: "image", mimeType: file.mimeType, data, uri };
+		}
+		return { type: "resource_link", uri, name: file.name, mimeType: file.mimeType, size: file.size };
 	}
 
 	private async firstPromptText(message: string): Promise<string> {

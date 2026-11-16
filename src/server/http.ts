@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 import type { AgentDefaults, Notebook, ServerEvent, TeachingMode } from "../shared/types.ts";
 import { NotebookStore, normalizeNotebook, removeSessionDir } from "./store.ts";
 import { listSources, openSource } from "./sources.ts";
-import { TurnError, TurnRunner, type AgentPatch } from "./turns.ts";
+import { TurnError, TurnRunner, type AgentPatch, type UploadedFile } from "./turns.ts";
 import { normalizeAgentCommand, writeAgentCommand, writeAgentDefaults } from "./workspace.ts";
 import { AgentRegistry } from "./agent-registry.ts";
 
@@ -27,6 +28,33 @@ const SOURCE_ASSET_TYPES: Record<string, string> = {
 	".otf": "font/otf",
 	".eot": "application/vnd.ms-fontobject",
 };
+
+const MAX_ATTACHMENTS = 10;
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const MAX_ATTACHMENTS_TOTAL_BYTES = 50 * 1024 * 1024;
+/** Notebook ids and stored attachment names; both become path segments. */
+const SAFE_SEGMENT = /^[A-Za-z0-9_-]+$/;
+const SAFE_ATTACHMENT = /^[A-Za-z0-9_-]+(?:\.[a-z0-9]{1,10})?$/;
+
+/** Validates `{ name, mimeType, data(base64) }[]` from a prompt body; a string is the error. */
+function parseUploads(value: unknown): UploadedFile[] | string {
+	if (value === undefined) return [];
+	if (!Array.isArray(value)) return "attachments must be an array";
+	if (value.length > MAX_ATTACHMENTS) return `at most ${MAX_ATTACHMENTS} attachments`;
+	const files: UploadedFile[] = [];
+	let total = 0;
+	for (const item of value as { name?: unknown; mimeType?: unknown; data?: unknown }[]) {
+		if (typeof item?.name !== "string" || typeof item.data !== "string" || typeof item.mimeType !== "string") return "bad attachment";
+		const name = item.name.replace(/[\\/\0-\x1f]/g, "_").slice(0, 255) || "file";
+		const mimeType = /^[\w.+-]+\/[\w.+-]+$/.test(item.mimeType) ? item.mimeType.toLowerCase() : "application/octet-stream";
+		const data = Buffer.from(item.data, "base64");
+		if (data.byteLength > MAX_ATTACHMENT_BYTES) return `${name} is larger than 20 MB`;
+		total += data.byteLength;
+		if (total > MAX_ATTACHMENTS_TOTAL_BYTES) return "attachments exceed 50 MB in total";
+		files.push({ name, mimeType, data });
+	}
+	return files;
+}
 
 function sourceResponse(file: Blob, sourcePath: string, asset = false): Response {
 	const extension = path.extname(sourcePath).toLowerCase();
@@ -243,20 +271,22 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 					runners.delete(id);
 					await store.deleteNotebook(id);
 					await removeSessionDir(opts.kyoshiDir, id);
+					if (SAFE_SEGMENT.test(id)) await rm(path.join(opts.kyoshiDir, "attachments", id), { recursive: true, force: true });
 					return new Response(null, { status: 204 });
 				}
 			}
 			if (segs.length === 4 && segs[3] === "prompt" && req.method === "POST") {
 				const body = (await readJson(req)) as
-					| { text?: unknown; parentId?: unknown; quote?: unknown }
+					| { text?: unknown; parentId?: unknown; quote?: unknown; attachments?: unknown }
 					| null;
+				const files = parseUploads(body?.attachments);
+				if (typeof files === "string") return errorResponse(files, 400);
+				if (files.length > 0 && !SAFE_SEGMENT.test(id)) return errorResponse("bad notebook id", 400);
 				const text = body?.text;
-				if (typeof text !== "string" || text.length < 1 || text.length > 20000) {
+				if (typeof text !== "string" || text.length > 20000 || (text.length < 1 && files.length === 0)) {
 					return errorResponse("text must be 1-20000 characters", 400);
 				}
-				const input: { text: string; parentId?: string; quote?: { cellId: string; text: string } } = {
-					text,
-				};
+				const input: Parameters<TurnRunner["startPrompt"]>[0] = { text, files };
 				if (body?.parentId !== undefined) {
 					if (typeof body.parentId !== "string") return errorResponse("bad parentId", 400);
 					input.parentId = body.parentId;
@@ -330,6 +360,15 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 				const r = runner(id);
 				return sseResponse(r);
 			}
+		}
+
+		// Learner attachments: `/api/attachments/<notebookId>/<file>`, the cell's stored `path`.
+		if (segs.length === 4 && segs[1] === "attachments" && req.method === "GET") {
+			const [, , nb, file] = segs;
+			if (!SAFE_SEGMENT.test(nb!) || !SAFE_ATTACHMENT.test(file!)) return errorResponse("not found", 404);
+			const blob = Bun.file(path.join(opts.kyoshiDir, "attachments", nb!, file!));
+			if (!(await blob.exists())) return errorResponse("not found", 404);
+			return sourceResponse(blob, file!, true);
 		}
 
 		if (segs.length === 2 && segs[1] === "sources") {

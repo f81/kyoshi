@@ -82,9 +82,16 @@ export function deleteNotebook(id: string): Promise<void> {
 	return request<void>(`/api/notebooks/${id}`, { method: "DELETE" });
 }
 
+/** A pasted or dropped file, base64-encoded for the prompt body. */
+export interface PromptUpload {
+	name: string;
+	mimeType: string;
+	data: string;
+}
+
 export function postPrompt(
 	id: string,
-	body: { text: string; parentId?: string; quote?: { cellId: string; text: string } },
+	body: { text: string; parentId?: string; quote?: { cellId: string; text: string }; attachments?: PromptUpload[] },
 ): Promise<{ turnId: string }> {
 	return request<{ turnId: string }>(`/api/notebooks/${id}/prompt`, {
 		method: "POST",
@@ -133,4 +140,9 @@ export function listSources(): Promise<SourceList> {
 
 export function sourceRawUrl(path: string): string {
 	return `/api/sources/raw?path=${encodeURIComponent(path)}`;
+}
+
+/** Where a prompt attachment's stored `path` is served. */
+export function attachmentUrl(path: string): string {
+	return `/api/${path.split("/").map(encodeURIComponent).join("/")}`;
 }
