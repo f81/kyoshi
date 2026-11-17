@@ -15,6 +15,7 @@ export interface TensorCell extends CellBase {
 
 export const tensorModel: CellModel<TensorCell> = {
 	sourceText: (cell) => cell.source,
+	revisable: { field: "caption", get: (cell) => cell.caption ?? "", set: (cell, caption) => ({ ...cell, caption }) },
 	toMarkdown: (cell) => [
 		`**${cell.title}**`,
 		``,

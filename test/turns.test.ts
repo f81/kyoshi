@@ -553,7 +553,7 @@ describe("TurnRunner", () => {
 		expect(events.slice(-2)).toEqual([`cell:${target.id}`, "turn:completed"]);
 		const reloaded = await store.loadNotebook(notebook.id);
 		expect(reloaded?.cells).toEqual([updated, other]);
-		expect(reloaded?.turns[turnId].edit?.updated).toBe(true);
+		expect(reloaded?.turns[turnId].edit).toMatchObject({ updated: true, previous: target.markdown });
 		const markdown = await readFile(path.join(kyoshiDir, "notebooks", `${notebook.id}.md`), "utf8");
 		expect(markdown).toContain(updated.markdown);
 		expect(markdown).not.toContain(passage);
@@ -609,7 +609,7 @@ describe("TurnRunner", () => {
 			await awaitTurnEnd(runner);
 			expect(notebook.cells).toEqual([root, expected]);
 			expect((await store.loadNotebook(notebook.id))?.cells).toEqual(JSON.parse(JSON.stringify([root, expected])));
-			expect(notebook.turns[turnId].edit).toEqual({ cellId: cell.id, request: "Clarify this in place", updated: true });
+			expect(notebook.turns[turnId].edit).toMatchObject({ cellId: cell.id, request: "Clarify this in place", updated: true });
 		}
 	});
 

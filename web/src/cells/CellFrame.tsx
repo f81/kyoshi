@@ -54,5 +54,5 @@ export function CellContent({
 	turnError?: string;
 }) {
 	const View = viewOf(cell);
-	return <CellRevision cellId={cell.id}><View cell={cell} number={number} turnError={turnError} /></CellRevision>;
+	return <CellRevision cell={cell} render={(shown) => <View cell={shown} number={number} turnError={turnError} />} />;
 }

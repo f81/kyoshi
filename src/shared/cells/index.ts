@@ -32,6 +32,12 @@ export interface CellModel<C extends Cell> {
 	toMarkdown(cell: C, ctx: { number: number }): string[];
 	/** Left-rail outline entries for a top-level cell (may be empty). */
 	outline(cell: C): Omit<OutlineItem, "cellId" | "threadCount">[];
+	/** The one text field an Ask revision rewrites in place: its name for the agent, read, and replace. */
+	revisable: {
+		field: string;
+		get(cell: C): string;
+		set(cell: C, text: string): C;
+	};
 }
 
 export const cellModels: { [K in CellKind]: CellModel<CellOf<K>> } = {

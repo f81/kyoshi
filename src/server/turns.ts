@@ -15,6 +15,7 @@ import {
 } from "../shared/cells/question.ts";
 import type { PromptAttachment } from "../shared/cells/prompt.ts";
 import { repairEscapedNewlines } from "../shared/cells/markdown.ts";
+import { modelOf } from "../shared/cells/index.ts";
 import type { TensorCell } from "../shared/cells/tensor.ts";
 import {
 	newId,
@@ -163,24 +164,6 @@ function titleFromText(text: string): string {
 	const cut = text.slice(0, 60);
 	const space = cut.lastIndexOf(" ");
 	return space > 0 ? cut.slice(0, space) : cut;
-}
-
-function editableSource(cell: Cell): { field: string; text: string } {
-	switch (cell.kind) {
-		case "content": return { field: "markdown", text: cell.markdown };
-		case "prompt": return { field: "text", text: cell.text };
-		case "question": return { field: "question.prompt", text: cell.question.prompt };
-		case "tensor": return { field: "caption", text: cell.caption ?? "" };
-	}
-}
-
-function withEditableSource(cell: Cell, text: string): Cell {
-	switch (cell.kind) {
-		case "content": return { ...cell, markdown: text };
-		case "prompt": return { ...cell, text };
-		case "question": return { ...cell, question: { ...cell.question, prompt: text } };
-		case "tensor": return { ...cell, caption: text };
-	}
 }
 
 export class TurnRunner {
@@ -344,10 +327,11 @@ export class TurnRunner {
 		let cell: Cell | undefined;
 		let message = input.text;
 		if (target && input.quote) {
-			const source = editableSource(target);
-			this.revision = { original: source.text, source: source.text, aborted: false };
+			const revisable = modelOf(target).revisable;
+			const source = revisable.get(target);
+			this.revision = { original: source, source, aborted: false };
 			message = "[kyoshi] Revise the existing notebook cell below in place. The learner's request and optional selection identify the passage to improve; integrate the answer into that passage rather than adding a reply. Use revise_cell with unique exact oldText and replacement newText from the full editable source. Preserve unrelated text and existing learner work. Only this field may change; never alter answers, options, grading, diagram source, or other cells. Do not call creation or feedback tools, and do not write a separate assistant reply. End your turn after staging the revision. A turn with no actual change is an error.\n\n" +
-				JSON.stringify({ cellId: target.id, field: source.field, source: source.text, selection: input.quote.text, request: input.text }, null, 2);
+				JSON.stringify({ cellId: target.id, field: revisable.field, source, selection: input.quote.text, request: input.text }, null, 2);
 		} else {
 			cell = {
 				id: newId("c_"),
@@ -776,16 +760,18 @@ export class TurnRunner {
 					const index = this.notebook.cells.findIndex((c) => c.id === edit.cellId);
 					if (revision.aborted) throw new Error("Revision cancelled before commit");
 					if (index < 0) throw new Error(`unknown edit cell ${edit.cellId}`);
+					const revised = (cell: Cell) => modelOf(cell).revisable.set(cell, revision.source);
 					const updated: Notebook = {
 						...this.notebook,
-						cells: this.notebook.cells.map((cell, i) => i === index ? withEditableSource(cell, revision.source) : cell),
-						turns: { ...this.notebook.turns, [turn.id]: { ...turn, edit: { ...edit, updated: true } } },
+						cells: this.notebook.cells.map((cell, i) => i === index ? revised(cell) : cell),
+						turns: { ...this.notebook.turns, [turn.id]: { ...turn, edit: { ...edit, updated: true, previous: revision.original } } },
 					};
 					await this.opts.store.saveNotebook(updated);
-					const cell = withEditableSource(this.notebook.cells[index], revision.source);
+					const cell = revised(this.notebook.cells[index]);
 					this.notebook.cells[index] = cell;
 					this.notebook.updatedAt = updated.updatedAt;
 					edit.updated = true;
+					edit.previous = revision.original;
 					this.dirtyCells.delete(cell.id);
 					touched = cell;
 				});

@@ -353,6 +353,11 @@ export const questionModel: CellModel<QuestionCell> = {
 		if (q.type !== "parts") return q.prompt;
 		return [q.prompt, ...q.parts.map((part, i) => `**${partLabel(i)}** ${part.prompt}`)].join("\n\n");
 	},
+	revisable: {
+		field: "question.prompt",
+		get: (cell) => cell.question.prompt,
+		set: (cell, prompt) => ({ ...cell, question: { ...cell.question, prompt } }),
+	},
 	toMarkdown(cell, { number }) {
 		const q = cell.question;
 		const lines: string[] = [`## Q${number}`, ``, q.prompt, ``];

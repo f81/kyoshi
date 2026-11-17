@@ -78,8 +78,9 @@ export interface Turn {
 	id: string;
 	kind: "prompt" | "answers";
 	parentId?: CellId;
-	/** An Ask revision updates this existing cell instead of creating a thread. */
-	edit?: { cellId: CellId; quote?: string; request: string; updated?: boolean };
+	/** An Ask revision updates this existing cell instead of creating a thread.
+	 * `previous` is the revisable source it replaced, kept so the web app can mark what changed. */
+	edit?: { cellId: CellId; quote?: string; request: string; updated?: boolean; previous?: string };
 	/** An answers turn reports this answered question cell; its cells are placed right below it. */
 	after?: CellId;
 	status: "running" | "completed" | "aborted" | "error";

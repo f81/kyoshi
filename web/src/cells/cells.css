@@ -39,6 +39,8 @@
 	position: absolute;
 	right: 0;
 	top: 0.75rem;
+	/* above the content and a sticky revision card */
+	z-index: 3;
 	display: flex;
 	gap: 0.375rem;
 	opacity: 0;
@@ -119,28 +121,80 @@
 	padding-top: 0.125rem;
 }
 
+/* ---------- Ask revisions ---------- */
+.cell-revision {
+	position: relative;
+}
 .cell-revision-status {
-	position: sticky;
-	top: 4rem;
-	z-index: 2;
 	display: flex;
-	align-items: flex-start;
-	gap: 0.6rem;
-	padding: 0.7rem 0.85rem;
+	flex-direction: column;
+	gap: 0.15rem;
+	padding: 0.5rem 0.85rem 0.6rem;
 	margin-bottom: 1rem;
 	border: 1px solid var(--line);
+	border-left: 2px solid var(--revised);
 	border-radius: 0.65rem;
 	background: var(--raise);
 	color: var(--mut2);
 	font-size: 12px;
 }
-.cell-revision-status > svg { flex-shrink: 0; margin-top: 0.15rem; }
-.cell-revision-status strong { color: var(--strong); font-weight: 600; }
-.cell-revision-request { margin-top: 0.2rem; overflow-wrap: anywhere; }
-.cell-revision-detail { margin-top: 0.4rem; color: var(--mut); }
+/* Follows the reader through a long cell only while the revision runs. */
+.cell-revision-status-busy {
+	position: sticky;
+	top: 4rem;
+	z-index: 2;
+}
+.cell-revision-status.cell-revision-error {
+	border-left-color: #d97706;
+}
+.cell-revision-title {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	min-height: 1.625rem;
+}
+.cell-revision-title > svg { flex-shrink: 0; color: var(--revised); }
+.cell-revision-error .cell-revision-title > svg { color: #d97706; }
+.cell-revision-title strong { color: var(--strong); font-weight: 600; }
+.cell-revision-toggle {
+	color: var(--mut);
+	cursor: pointer;
+	text-decoration: underline;
+	text-decoration-color: var(--line-strong);
+	text-underline-offset: 3px;
+}
+.cell-revision-toggle:hover { color: var(--strong); }
+/* A card opening the cell shares its title row with the hover toolbar. */
+.cell:has(> .cell-revision:first-child > .cell-revision-status) > .cell-toolbar {
+	top: calc(2rem + 1px);
+	right: 0.5rem;
+}
+.cell > .cell-revision:first-child > .cell-revision-status .cell-revision-title {
+	padding-right: 10.5rem;
+}
+.cell-revision-request { padding-left: 1.375rem; overflow-wrap: anywhere; }
+.cell-revision-detail { padding-left: 1.375rem; margin-top: 0.25rem; color: var(--mut); }
 .cell-edit-passage { background: var(--selected); border-radius: 0.25rem; }
 .cell-revision-spinner { animation: cell-revision-spin 1s linear infinite; }
 @keyframes cell-revision-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
 	.cell-revision-spinner { animation: none; }
+}
+.cell-revision-before {
+	display: none;
+}
+/* Gutter bars beside the lines a revision changed. */
+.cell-revision-marks > span {
+	position: absolute;
+	left: -0.875rem;
+	width: 2px;
+	border-radius: 1px;
+	background: var(--revised);
+	pointer-events: none;
+}
+::highlight(kyoshi-revised) {
+	background-color: rgba(14, 165, 233, 0.16);
+}
+.dark ::highlight(kyoshi-revised) {
+	background-color: rgba(56, 189, 248, 0.2);
 }

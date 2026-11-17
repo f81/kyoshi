@@ -41,6 +41,7 @@ web/src/cells/registry.ts           cellViews registry (exhaustive over CellKind
 | `sourceText(cell)` | "Ask" quote + "Copy markdown" (sliced to 1500 chars) | the cell's own text/source |
 | `toMarkdown(cell, { number })` | `.kyoshi/notebooks/<id>.md` export (`store.ts`) | lines, ending with a blank `""`; thread cells are prefixed with `> ` automatically |
 | `outline(cell)` | left-rail Contents (`outline.ts`) | entries `{ level, kind, text, anchor }` for top-level cells; may be `[]`. `anchor` must be an element id on the page: `cell-<id>` (the frame) or ids your view sets |
+| `revisable` | Ask revisions (`turns.ts`) + the web "what changed" marks (`CellRevision`) | `{ field, get, set }` for the one text field an Ask may rewrite in place; `set` returns a new cell |
 | `numbered?` | export `## Q<n>` numbering | only question-like kinds |
 
 What you get for free from the chrome (`CellFrame`, `Thread`, `App`): the `<section id="cell-<id>">` frame, the `number` prop (top-level index, rendered by your view), hover Ask/Copy toolbar, divider lines, thread rendering, SSE live updates (`cell` events upsert any `Cell`), persistence, and the activity line ("Consulted N sources") above a turn's first non-prompt cell.

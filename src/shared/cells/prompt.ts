@@ -22,6 +22,7 @@ export interface PromptCell extends CellBase {
 
 export const promptModel: CellModel<PromptCell> = {
 	sourceText: (cell) => cell.text,
+	revisable: { field: "text", get: (cell) => cell.text, set: (cell, text) => ({ ...cell, text }) },
 	toMarkdown(cell) {
 		const body: string[] = [];
 		if (cell.quote && cell.quote.text) body.push(cell.quote.text, "");

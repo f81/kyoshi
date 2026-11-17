@@ -155,7 +155,7 @@ Cell ordering, revisions, and legacy threading:
 - `cells` is kept in insertion order.
 - A top-level cell has no `parentId`.
 - The thread of cell X is every cell with `parentId === X`, in array order, rendered under X.
-- `Turn.edit` records an Ask revision's target, optional selected passage, request, and `updated:true` only after the revised source commits. The target keeps its original id, `createdAt`, `turnId`, parent, and array position.
+- `Turn.edit` records an Ask revision's target, optional selected passage, request, and, only after the revised source commits, `updated:true` with `previous` (the revisable source it replaced). The target keeps its original id, `createdAt`, `turnId`, parent, and array position.
 - Ask from a legacy thread revises that exact cell, not its root. Explicit replies using `parentId` without `quote` still reuse the thread root, so legacy threads remain one level deep.
 
 ### 4. ACP bridge (`src/server/acp.ts`, `agent.ts`, `mcp.ts`, `mcp-bridge.ts`)
@@ -518,7 +518,8 @@ Neither teaching mode requires agent-private subagents or a `task` tool. Noteboo
 - `Ask` on a cell anchors the composer to that exact cell using `quote:{cellId,text:""}`; the request identifies the relevant passage and the server supplies the full editable source. A whole-cell Ask is not permission to rewrite unrelated material.
 - Selecting text inside a cell shows a floating `Ask about this` button that uses that exact cell id and selection as `quote.text`, including inside a legacy thread.
 - The composer shows a dismissible anchor chip. Sending posts `/prompt` with `quote`, clears the submitted anchor, and keeps the view at the existing cell rather than scrolling to a new thread or the notebook bottom.
-- The target shows submission/running, revised, stopped, or error feedback for its edit turn. Its original content remains rendered until a successful commit; failures keep the original visible. Edit turns must not create pending assistant/thread rows.
+- The target shows submission/running, revised, stopped, or error feedback for its edit turn in a status card at the top of the cell (sticky only while running; a card opening the cell shares its title row with the hover Ask/Copy toolbar, which always stays above it). Its original content remains rendered until a successful commit; failures keep the original visible. Edit turns must not create pending assistant/thread rows.
+- After a committed revision that recorded `previous`, the cell marks what changed: the web app renders the cell once more, offscreen, with the previous source, diffs the rendered words of both versions, highlights inserted or rewritten words (CSS Highlight API, `::highlight(kyoshi-revised)`), and draws a gutter bar beside every changed line, including where text was only removed. The card's `Hide changes`/`Show changes` toggles the marks; they cover the latest revision of each cell and survive reloads.
 - Without an anchor, cells append at the end. The view auto-scrolls only if it was already within 200px of the bottom.
 
 **Composer:**

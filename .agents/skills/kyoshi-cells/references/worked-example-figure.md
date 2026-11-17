@@ -21,6 +21,7 @@ export interface FigureCell extends CellBase {
 
 export const figureModel: CellModel<FigureCell> = {
 	sourceText: (cell) => cell.mermaid,
+	revisable: { field: "caption", get: (cell) => cell.caption ?? "", set: (cell, caption) => ({ ...cell, caption }) },
 	toMarkdown: (cell) => [
 		`**${cell.title}**`,
 		``,

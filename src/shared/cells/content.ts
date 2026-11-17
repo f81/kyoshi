@@ -39,6 +39,7 @@ function extractHeadings(markdown: string): { level: 1 | 2 | 3; text: string }[]
 
 export const contentModel: CellModel<ContentCell> = {
 	sourceText: (cell) => cell.markdown,
+	revisable: { field: "markdown", get: (cell) => cell.markdown, set: (cell, markdown) => ({ ...cell, markdown }) },
 	toMarkdown: (cell) => [cell.markdown, ``],
 	/** Anchors `${id}-h${i}` match the ids ContentView assigns after render. */
 	outline: (cell) =>
