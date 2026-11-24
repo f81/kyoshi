@@ -44,9 +44,24 @@ export function App() {
 	const [revisionSubmission, setRevisionSubmission] = useState<RevisionSubmission | null>(null);
 	const composerRef = useRef<MentionInputHandle>(null);
 	// App outlives notebook switches, so the pane follows the learner across
-	// notebooks; localStorage carries it across reloads.
-	const [sourcePane, setSourcePane] = useState<SourcePaneState | null>(savedSourcePane);
-	useEffect(() => saveSourcePane(sourcePane), [sourcePane]);
+	// notebooks; localStorage carries it across reloads, per workspace root.
+	const [sourcePane, setSourcePane] = useState<SourcePaneState | null>(null);
+	const workspaceRoot = workspace?.root ?? null;
+	const restoredRoot = useRef<string | null>(null);
+	useEffect(() => {
+		if (!workspaceRoot) return;
+		// First time this root is known: restore its saved pane (unless the learner
+		// already opened one) instead of overwriting it with the initial state.
+		if (restoredRoot.current !== workspaceRoot) {
+			restoredRoot.current = workspaceRoot;
+			const saved = sourcePane ? null : savedSourcePane(workspaceRoot);
+			if (saved) {
+				setSourcePane(saved);
+				return;
+			}
+		}
+		saveSourcePane(workspaceRoot, sourcePane);
+	}, [workspaceRoot, sourcePane]);
 	const [settingsOpen, setSettingsOpen] = useState(false);
 	const notebookRef = useRef<HTMLElement>(null);
 	const nearBottom = useRef(true);

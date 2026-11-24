@@ -20,12 +20,16 @@ export interface SourcePaneState {
 	tab: SourcePaneTab;
 }
 
-const STATE_KEY = "kyoshi.preview";
+/** One origin serves whichever workspace `kyoshi serve` runs on that port, and
+ * the pane names workspace-relative files, so its state is kept per workspace root. */
+function stateKey(root: string): string {
+	return `kyoshi.preview:${root}`;
+}
 
-/** The pane as last left in this browser, or null when it was closed. */
-export function savedSourcePane(): SourcePaneState | null {
+/** The pane as last left in this browser for `root`, or null when it was closed. */
+export function savedSourcePane(root: string): SourcePaneState | null {
 	try {
-		const saved: unknown = JSON.parse(localStorage.getItem(STATE_KEY) ?? "null");
+		const saved: unknown = JSON.parse(localStorage.getItem(stateKey(root)) ?? "null");
 		if (!saved || typeof saved !== "object") return null;
 		const { source, tab } = saved as { source?: { path?: unknown; fragment?: unknown } | null; tab?: unknown };
 		const open: OpenSource | null =
@@ -36,10 +40,10 @@ export function savedSourcePane(): SourcePaneState | null {
 	} catch { return null; }
 }
 
-export function saveSourcePane(state: SourcePaneState | null): void {
+export function saveSourcePane(root: string, state: SourcePaneState | null): void {
 	try {
-		if (state) localStorage.setItem(STATE_KEY, JSON.stringify(state));
-		else localStorage.removeItem(STATE_KEY);
+		if (state) localStorage.setItem(stateKey(root), JSON.stringify(state));
+		else localStorage.removeItem(stateKey(root));
 	} catch { /* Storage may be disabled. */ }
 }
 
