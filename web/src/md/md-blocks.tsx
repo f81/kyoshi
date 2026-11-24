@@ -64,7 +64,10 @@ export function CopyCorner({
 	const timerRef = useRef<number | undefined>(undefined);
 	useEffect(() => () => window.clearTimeout(timerRef.current), []);
 	return (
-		<span className={"relative inline-flex" + (className ? ` ${className}` : "")}>
+		// A caller's className carries its own position (absolute); appending it
+		// to `relative` let `relative` win in Tailwind's order, leaving the corner
+		// in flow, where it pushed the code block down by a line.
+		<span className={"inline-flex " + (className ?? "relative")}>
 			<button
 				type="button"
 				aria-label={label}
@@ -186,8 +189,8 @@ export function MarkdownCode(props: ComponentProps<"code"> & ExtraProps) {
 	const startLine = startMatch ? Number.parseInt(startMatch[1]!, 10) : undefined;
 	const lineNumbers = !/\bnoLineNumbers\b/.test(meta);
 	return (
-		<div className="group/md relative" data-testid="md-code">
-			<CopyCorner className="absolute top-1.5 right-2 z-10" getText={() => source} label="Copy code" />
+		<div className="md-code group/md relative" data-testid="md-code">
+			<CopyCorner className="absolute top-[9px] right-2 z-10" getText={() => source} label="Copy code" />
 			<CodeBlock
 				code={source}
 				language={language}

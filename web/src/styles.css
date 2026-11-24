@@ -269,7 +269,7 @@ main {
 .prose-k h1 + *,
 .prose-k h2 + *,
 .prose-k h3 + * { margin-top: 0.5rem; }
-.prose-k :is(p, ul, ol, pre, blockquote, [data-streamdown="table-wrapper"], [data-streamdown="code-block"], .katex-display) + :is(p, ul, ol, pre, blockquote, [data-streamdown="table-wrapper"], [data-streamdown="code-block"]) {
+.prose-k :is(p, ul, ol, pre, blockquote, [data-streamdown="table-wrapper"], .md-code, .katex-display) + :is(p, ul, ol, pre, blockquote, [data-streamdown="table-wrapper"], .md-code) {
   margin-top: 1rem;
 }
 .prose-k ul,
@@ -327,9 +327,29 @@ main {
 [data-streamdown="code-block"] {
   display: block;
   content-visibility: visible !important;
+  padding: 0.5rem; /* streamdown's p-2, zeroed by the unlayered reset */
 }
 [data-streamdown="code-block-body"] {
   margin-top: 0.5rem;
+}
+/* Language label as a pill. The header row matches the copy button's 24px
+ * so both share a centre line (md-blocks.tsx places the button at 9px:
+ * the card's 1px border + 8px padding). */
+[data-streamdown="code-block-header"] {
+  height: 1.5rem;
+}
+[data-streamdown="code-block-header"] > span {
+  margin-left: 0;
+  padding: 0.125rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--raise);
+  font-size: 11px;
+  line-height: 1rem;
+  color: var(--mut);
+}
+[data-streamdown="code-block-header"] > span:empty {
+  display: none;
 }
 .prose-k a {
   color: var(--strong);
