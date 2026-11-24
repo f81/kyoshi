@@ -156,6 +156,7 @@ a {
 
 ::-webkit-scrollbar {
   width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
@@ -317,6 +318,18 @@ main {
   overflow-y: visible;
   border: 0;
   border-radius: 0;
+}
+/* Streamdown lays the code block out as a flex column under an inline
+ * content-visibility:auto. WebKit sizes both without the body's horizontal
+ * scrollbar, so a wide block grew a spurious vertical scrollbar and its body
+ * overflowed the card. Block flow with normal visibility sizes them correctly;
+ * the margin replaces the flex gap. The body's inline 400px max-height stays. */
+[data-streamdown="code-block"] {
+  display: block;
+  content-visibility: visible !important;
+}
+[data-streamdown="code-block-body"] {
+  margin-top: 0.5rem;
 }
 .prose-k a {
   color: var(--strong);
