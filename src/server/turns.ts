@@ -13,7 +13,9 @@ import {
 	type QuestionCell,
 	type QuestionPart,
 } from "../shared/cells/question.ts";
-import type { PromptAttachment } from "../shared/cells/prompt.ts";
+import type { PromptAttachment, PromptCell } from "../shared/cells/prompt.ts";
+import type { SlideCell } from "../shared/cells/slide.ts";
+import { groupSlides } from "../shared/deck.ts";
 import { repairEscapedNewlines } from "../shared/cells/markdown.ts";
 import { modelOf } from "../shared/cells/index.ts";
 import type { TensorCell } from "../shared/cells/tensor.ts";
@@ -36,7 +38,7 @@ import {
 import { AcpProcess } from "./acp.ts";
 import { AGENT_NOT_CONFIGURED } from "../shared/workspace-agent.ts";
 import type { HostToolCall, HostToolResult, PromptFile, PromptOutcome, RpcAgentState, RpcFrame, RpcModel } from "./agent.ts";
-import { TOOL_DEFS, runHostTool } from "./tools.ts";
+import { TOOL_DEFS, hostToolsFor, runHostTool } from "./tools.ts";
 import { normalizeNotebook, type NotebookStore } from "./store.ts";
 import { verifyMcq } from "./mcq-verifier.ts";
 
@@ -159,6 +161,15 @@ function describeAnswer(item: QuestionPart, r: PartResponse): string[] {
 	return [];
 }
 
+/** A deck turn's fallback slide from prose the agent wrote without `show_slide`:
+ * its first `#`/`##` heading is the title. */
+function slideFromProse(prose: string): { title: string; body: string } {
+	const text = prose.trim();
+	const heading = /^#{1,3} +(.+)\n*/.exec(text);
+	if (!heading) return { title: "Notes", body: text };
+	return { title: heading[1]!.trim().slice(0, 60), body: text.slice(heading[0].length).trim() || text };
+}
+
 function titleFromText(text: string): string {
 	if (text.length <= 60) return text;
 	const cut = text.slice(0, 60);
@@ -176,6 +187,10 @@ export class TurnRunner {
 	/** Close prose at a question only if the agent has already written its reply. */
 	private proseClosed = false;
 	private revision: { original: string; source: string; aborted: boolean } | null = null;
+	/** Deck turns. Prompt and Continue turns (`holdProse`) keep prose off the notebook: a slide
+	 * replaces it, or it becomes the slide if none is shown. `asked` is a composer prompt staged
+	 * until the agent shows a detour slide (it is dropped when the agent revises `slideId` instead). */
+	private deckTurn: { holdProse: boolean; prose: string; slideShown: boolean; asked?: PromptCell; slideId?: CellId } | null = null;
 	/** Answered question cells waiting for their answers turn, in answer order. */
 	private queuedAnswers = new Set<CellId>();
 	private pendingAnswers = 0;
@@ -203,8 +218,8 @@ export class TurnRunner {
 	}
 
 	get meta(): NotebookMeta {
-		const { id, title, teachingMode, createdAt, updatedAt } = this.notebook;
-		return { id, title, teachingMode, createdAt, updatedAt };
+		const { id, title, teachingMode, format, createdAt, updatedAt } = this.notebook;
+		return { id, title, teachingMode, format, createdAt, updatedAt };
 	}
 
 	get busy(): boolean {
@@ -261,6 +276,11 @@ export class TurnRunner {
 	private placeCell(cell: Cell): void {
 		const turn = this.turn;
 		const cells = this.notebook.cells;
+		// A deck's next slide always goes last, even from an answers turn on an earlier slide.
+		if (cell.kind === "slide") {
+			cells.push(cell);
+			return;
+		}
 		if (turn && cell.kind === "content") {
 			const question = cells.findIndex((c) => c.turnId === turn.id && c.kind === "question");
 			if (question >= 0) {
@@ -285,7 +305,14 @@ export class TurnRunner {
 		}, 1000);
 	}
 
-	async startPrompt(input: { text: string; parentId?: CellId; quote?: { cellId: CellId; text: string }; files?: UploadedFile[] }): Promise<{
+	async startPrompt(input: {
+		text: string;
+		parentId?: CellId;
+		quote?: { cellId: CellId; text: string };
+		files?: UploadedFile[];
+		/** The deck slide the learner is viewing: the agent either revises it or shows a detour slide. */
+		slideId?: CellId;
+	}): Promise<{
 		turnId: string;
 	}> {
 		if (this.busy) throw new TurnError(409, "turn_running");
@@ -295,6 +322,14 @@ export class TurnRunner {
 		}
 		const target = input.quote ? this.notebook.cells.find((c) => c.id === input.quote!.cellId) : undefined;
 		if (input.quote && !target) throw new TurnError(400, `unknown edit cell ${input.quote.cellId}`);
+		const deck = this.notebook.format === "deck";
+		let viewed: SlideCell | undefined;
+		if (input.slideId !== undefined && deck) {
+			const slide = this.notebook.cells.find((c) => c.id === input.slideId);
+			if (slide?.kind !== "slide") throw new TurnError(400, `unknown slide ${input.slideId}`);
+			// Attachments, slash commands, and anchored or threaded prompts keep their own paths.
+			if (!input.quote && input.parentId === undefined && !input.files?.length && !input.text.startsWith("/")) viewed = slide;
+		}
 
 		const now = new Date().toISOString();
 		const turn: Turn = {
@@ -330,8 +365,18 @@ export class TurnRunner {
 			const revisable = modelOf(target).revisable;
 			const source = revisable.get(target);
 			this.revision = { original: source, source, aborted: false };
+			if (deck) this.deckTurn = { holdProse: false, prose: "", slideShown: false };
 			message = "[kyoshi] Revise the existing notebook cell below in place. The learner's request and optional selection identify the passage to improve; integrate the answer into that passage rather than adding a reply. Use revise_cell with unique exact oldText and replacement newText from the full editable source. Preserve unrelated text and existing learner work. Only this field may change; never alter answers, options, grading, diagram source, or other cells. Do not call creation or feedback tools, and do not write a separate assistant reply. End your turn after staging the revision. A turn with no actual change is an error.\n\n" +
 				JSON.stringify({ cellId: target.id, field: revisable.field, source, selection: input.quote.text, request: input.text }, null, 2);
+		} else if (viewed) {
+			// Staged: the prompt cell appears only if the agent answers with a detour slide.
+			const asked: PromptCell = { id: newId("c_"), createdAt: now, turnId: turn.id, kind: "prompt", text: input.text };
+			this.revision = { original: viewed.body, source: viewed.body, aborted: false };
+			this.deckTurn = { holdProse: true, prose: "", slideShown: false, asked, slideId: viewed.id };
+			message = "[kyoshi] The learner is viewing the deck slide below and wrote the message in `request`. Decide how to answer it, then write no other reply:\n" +
+				"- If it asks about something on this slide, or about an earlier idea or term they are missing or have forgotten, answer it inside this slide: call revise_cell (oldText/newText against the slide body) to weave a short answer in, e.g. a `> [!note] Refresher` callout right after the passage it concerns. Keep the slide short, preserve the rest of it, and do not show a slide or pose a question.\n" +
+				"- Otherwise (a new topic, a tangent, a request to go further or to practise), call show_slide once for a detour slide that answers it, then pose at most one check for it.\n\n" +
+				JSON.stringify({ slideId: viewed.id, title: viewed.title, body: viewed.body, request: input.text }, null, 2);
 		} else {
 			cell = {
 				id: newId("c_"),
@@ -344,6 +389,7 @@ export class TurnRunner {
 			};
 			this.notebook.cells.push(cell);
 			if (this.notebook.title === "Untitled notebook") this.notebook.title = titleFromText(input.text || attachments[0]!.name);
+			if (deck) this.deckTurn = { holdProse: input.parentId === undefined, prose: "", slideShown: false };
 		}
 
 		await this.save();
@@ -397,7 +443,8 @@ export class TurnRunner {
 				command,
 				getContext: () => JSON.stringify(this.notebook),
 				teachingMode: this.notebook.teachingMode,
-				hostTools: TOOL_DEFS,
+				format: this.notebook.format,
+				hostTools: hostToolsFor(this.notebook.format),
 			});
 		}
 		created.onEvent((frame) => this.onFrame(frame));
@@ -625,6 +672,12 @@ export class TurnRunner {
 			const ev = frame.assistantMessageEvent;
 			if (typeof ev !== "object" || ev === null || !("type" in ev) || ev.type !== "text_delta") return;
 			if (!("delta" in ev) || typeof ev.delta !== "string") return;
+			const deck = this.deckTurn;
+			if (deck?.slideShown) return;
+			if (deck?.holdProse) {
+				deck.prose += ev.delta;
+				return;
+			}
 			this.proseStarted ||= /\S/.test(ev.delta);
 			const cell = this.currentContentCell();
 			cell.markdown += ev.delta;
@@ -637,6 +690,12 @@ export class TurnRunner {
 			if (turn.edit || this.proseClosed) return;
 			const message = frame.message;
 			if (typeof message !== "object" || message === null || !("role" in message) || message.role !== "assistant") {
+				return;
+			}
+			const deck = this.deckTurn;
+			if (deck?.slideShown) return;
+			if (deck?.holdProse) {
+				if (deck.prose.length > 0) deck.prose += "\n\n";
 				return;
 			}
 			const cell = this.currentContentId
@@ -707,6 +766,7 @@ export class TurnRunner {
 			if (outcome.error) turn.error = outcome.error;
 
 			const touched: Cell[] = [];
+			touched.push(...this.settleDeckTurn(turn));
 			if (this.currentContentId) {
 				const cell = this.notebook.cells.find((c) => c.id === this.currentContentId);
 				if (cell && cell.kind === "content" && cell.status === "streaming") {
@@ -734,6 +794,7 @@ export class TurnRunner {
 
 		this.turn = null;
 		this.revision = null;
+		this.deckTurn = null;
 		this.proseStarted = false;
 		this.proseClosed = false;
 		this.finalizing = false;
@@ -791,8 +852,22 @@ export class TurnRunner {
 
 	reviseCell(oldText: string, newText: string): { ok: true } | { ok: false; error: string } {
 		const revision = this.revision;
+		const deck = this.deckTurn;
+		const turn = this.turn;
+		if (!this.editing && turn?.status === "running" && revision && !revision.aborted && deck?.slideId && !deck.slideShown) {
+			// The agent chose to answer the learner inside the slide they are viewing.
+			turn.edit = { cellId: deck.slideId, request: deck.asked?.text ?? "" };
+			deck.asked = undefined;
+			deck.prose = "";
+			this.broadcast({ type: "turn", turn: { ...turn, edit: { ...turn.edit }, activity: [...turn.activity] } });
+		}
 		if (!this.editing || this.turn?.status !== "running" || !revision || revision.aborted) {
-			return { ok: false, error: "revise_cell is only available during a running Ask revision." };
+			return {
+				ok: false,
+				error: deck?.slideShown
+					? "This turn already showed a slide; revise_cell is no longer available."
+					: "revise_cell is only available during a running Ask revision.",
+			};
 		}
 		if (oldText === newText) return { ok: false, error: "Revision is a no-op; oldText and newText must differ." };
 		if (oldText === "") {
@@ -903,6 +978,14 @@ export class TurnRunner {
 			lines.push(
 				`${open} other question${open === 1 ? " of this set is" : "s of this set are"} still unanswered. Give feedback on this answer only — re-explain the idea if it was missed — and do not continue the lesson or pose new questions yet.`,
 			);
+		} else if (this.notebook.format === "deck") {
+			const last = groupSlides(cells).at(-1);
+			const onLast = last?.cells.some((c) => c.id === cell.id) === true;
+			lines.push(
+				onLast
+					? "This is a deck: your feedback (one or two lines) appears under the question on the learner's current slide. If the answer landed, stop after the feedback — the learner presses Continue for the next slide. If it did not, call show_slide once for a retry slide that re-explains the idea differently (a new representation or a simpler instance), then pose one new check on it."
+					: "This is a deck and the question is on an earlier slide the learner went back to. Give feedback only (one or two lines); do not show a slide or pose a question.",
+			);
 		} else if (later > 0) {
 			lines.push(
 				`This question is earlier in the notebook, above ${later} later cell${later === 1 ? "" : "s"} the learner has already seen. Keep the reply about this answer — feedback, and a re-explanation or a follow-up check on the same idea if needed. Do not continue the lesson past what follows or repeat it.`,
@@ -931,6 +1014,7 @@ export class TurnRunner {
 		};
 		this.turn = turn;
 		this.notebook.turns[turn.id] = turn;
+		if (this.notebook.format === "deck") this.deckTurn = { holdProse: false, prose: "", slideShown: false };
 		this.broadcast({ type: "turn", turn });
 
 		let connection: AgentConnection;
@@ -1043,7 +1127,107 @@ export class TurnRunner {
 
 	/** True once the running turn's prose is closed by a question posed after it. */
 	get proseBeforeQuestion(): boolean {
-		return this.proseClosed;
+		// After a deck slide, later prose is dropped anyway: the agent should just stop.
+		return this.proseClosed || this.deckTurn?.slideShown === true;
+	}
+
+	get slideRequired(): boolean {
+		const deck = this.deckTurn;
+		return deck !== null && deck.holdProse && !deck.slideShown;
+	}
+
+	addSlide(slide: { title: string; body: string }): { ok: true; id: CellId } | { ok: false; error: string } {
+		const deck = this.deckTurn;
+		const turn = this.turn;
+		if (this.notebook.format !== "deck" || !turn || turn.status !== "running") {
+			return { ok: false, error: "show_slide is only available in a deck while a turn is running." };
+		}
+		if (!deck) return { ok: false, error: "show_slide is not available in this turn." };
+		if (deck.slideShown) {
+			return { ok: false, error: "One slide per turn: this turn already showed one. End your turn; the learner presses Continue when ready for the next slide." };
+		}
+		deck.slideShown = true;
+		deck.prose = "";
+		// A detour slide: the learner's staged question is no longer a revision request.
+		if (deck.slideId) this.revision = null;
+		if (deck.asked) {
+			this.materializeAsked(deck.asked);
+			deck.asked = undefined;
+		}
+		return { ok: true, id: this.appendToolCell<SlideCell>({ kind: "slide", ...slide }).id };
+	}
+
+	/** Adds a staged deck prompt cell (the "You asked" chip) at the end of the notebook. */
+	private materializeAsked(asked: PromptCell): void {
+		this.notebook.cells.push(asked);
+		if (this.notebook.title === "Untitled notebook") this.notebook.title = titleFromText(asked.text);
+		this.broadcast({ type: "cell", cell: asked });
+		this.broadcast({ type: "meta", meta: this.meta });
+	}
+
+	/** Ends a deck turn that showed no slide: held prose from a completed turn becomes the slide,
+	 * and a staged learner question is kept either way. Returns the cells it added. */
+	private settleDeckTurn(turn: Turn): Cell[] {
+		const deck = this.deckTurn;
+		if (!deck || deck.slideShown) return [];
+		const added: Cell[] = [];
+		if (deck.asked) {
+			this.notebook.cells.push(deck.asked);
+			if (this.notebook.title === "Untitled notebook") this.notebook.title = titleFromText(deck.asked.text);
+			added.push(deck.asked);
+			deck.asked = undefined;
+		}
+		if (!deck.holdProse) return added;
+		if (turn.status === "completed" && deck.prose.trim()) {
+			const slide: SlideCell = {
+				id: newId("c_"),
+				createdAt: new Date().toISOString(),
+				turnId: turn.id,
+				kind: "slide",
+				...slideFromProse(deck.prose),
+			};
+			this.notebook.cells.push(slide);
+			added.push(slide);
+		} else if (turn.status === "completed") {
+			turn.status = "error";
+			turn.error = "The teacher showed no slide.";
+		}
+		deck.prose = "";
+		return added;
+	}
+
+	/** Continue (or Skip) on a deck slide: a turn with no prompt cell asking for the next slide. */
+	async continueDeck(slideId: CellId): Promise<{ turnId: string }> {
+		if (this.busy) throw new TurnError(409, "turn_running");
+		if (this.notebook.format !== "deck") throw new TurnError(400, "not a deck");
+		const slides = groupSlides(this.notebook.cells);
+		const slide = slides.find((s) => s.slide.id === slideId);
+		if (!slide) throw new TurnError(400, `unknown slide ${slideId}`);
+		this.requireAgent();
+		const open = slide.cells.filter((c): c is QuestionCell => c.kind === "question" && !c.response);
+		const turn: Turn = { id: newId("t_"), kind: "continue", status: "running", activity: [] };
+		this.turn = turn;
+		this.notebook.turns[turn.id] = turn;
+		this.deckTurn = { holdProse: true, prose: "", slideShown: false };
+		await this.save();
+		this.broadcast({ type: "turn", turn });
+
+		const title = `slide ${slide.slide.id} "${slide.slide.title}"`;
+		const message = [
+			open.length > 0
+				? `[kyoshi] The learner skipped the check on ${title} (cell${open.length === 1 ? "" : "s"} ${open.map((c) => c.id).join(", ")}) without answering and pressed Skip. Move on, but do not treat that step as learned.`
+				: `[kyoshi] The learner finished ${title} and pressed Continue.`,
+			"Show the next slide with show_slide (one slide, at most one check), then end your turn. If the plan is done, show a short closing summary slide instead.",
+		].join("\n");
+		let connection: AgentConnection;
+		try {
+			connection = await this.ensureConnection();
+		} catch (error) {
+			await this.finishTurn({ status: "error", error: errorMessage(error) });
+			throw new TurnError(502, `agent_start_failed: ${errorMessage(error)}`);
+		}
+		void this.runPrompt(connection, message);
+		return { turnId: turn.id };
 	}
 
 	async addQuestion(q: Question): Promise<CellId> {

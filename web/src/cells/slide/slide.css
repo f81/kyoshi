@@ -1,0 +1,12 @@
+/* Slide cell: title + body. Sizes grow on the deck stage (deck.css). */
+.slide-title {
+	margin: 0.375rem 0 0.75rem;
+	font-size: 1.5rem;
+	font-weight: 600;
+	letter-spacing: -0.025em;
+	line-height: 1.25;
+	color: var(--strong);
+}
+.slide-body > :first-child {
+	margin-top: 0;
+}

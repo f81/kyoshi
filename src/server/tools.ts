@@ -3,6 +3,8 @@ import { validateQuestion, type QuestionArgs } from "../shared/grading/index.ts"
 import type { Question } from "../shared/cells/question.ts";
 import { parseTensorDiagram, TENSOR_DIAGRAM_LIMITS, TENSOR_DIAGRAM_SYNTAX } from "../shared/tensor-diagram.ts";
 import { layoutTensorDiagram } from "../shared/tensor-layout.ts";
+import { SLIDE_LIMITS, validateSlide } from "../shared/deck.ts";
+import type { NotebookFormat } from "../shared/types.ts";
 import type { HostToolResult, RpcHostToolDefinition } from "./agent.ts";
 
 /** Fields of one input: a whole question or one part of a `parts` check. */
@@ -165,7 +167,27 @@ export const TOOL_DEFS: RpcHostToolDefinition[] = [
 			additionalProperties: false,
 		},
 	},
+	{
+		name: "show_slide",
+		label: "Show slide",
+		description:
+			`Decks only. Show the learner the next slide: one idea, about 40–100 words, at most one example, diagram (a \`\`\`mermaid fence) or display-math block. The body is Markdown with $…$ / $$…$$ math and > [!note] callouts. Show exactly one slide per turn, then pose at most one check for it with pose_question and end your turn; the learner presses Continue when ready for the next one, so never write slides ahead. A slide over ${SLIDE_LIMITS.words} words of prose, with more than one diagram or display-math block, or with a title over ${SLIDE_LIMITS.title} characters is rejected: split the idea into two steps and show the first. Escape newlines exactly once (\`\\n\`) inside the JSON you write.`,
+		parameters: {
+			type: "object",
+			properties: {
+				title: { type: "string", description: "A short formal title naming the idea (a noun phrase, no question)." },
+				body: { type: "string", description: "The slide's Markdown." },
+			},
+			required: ["title", "body"],
+			additionalProperties: false,
+		},
+	},
 ];
+
+/** The tools a notebook's agent gets: `show_slide` only in decks. */
+export function hostToolsFor(format: NotebookFormat): RpcHostToolDefinition[] {
+	return format === "deck" ? TOOL_DEFS : TOOL_DEFS.filter((tool) => tool.name !== "show_slide");
+}
 
 export interface HostToolTarget {
 	readonly editing: boolean;
@@ -174,6 +196,9 @@ export interface HostToolTarget {
 	reviseCell(oldText: string, newText: string): { ok: true } | { ok: false; error: string };
 	addQuestion(q: Question): Promise<string>;
 	addTensorDiagram(diagram: { title: string; source: string; caption?: string }): string;
+	/** Deck turns that start without a slide (a prompt or Continue) must show one before any other cell. */
+	readonly slideRequired: boolean;
+	addSlide(slide: { title: string; body: string }): { ok: true; id: string } | { ok: false; error: string };
 	recordFeedback(
 		cellId: string,
 		verdict: "correct" | "partial" | "incorrect",
@@ -185,7 +210,7 @@ export async function runHostTool(
 	call: { toolName: string; arguments: unknown },
 	target: HostToolTarget,
 ): Promise<HostToolResult> {
-	if (target.editing && ["pose_question", "grade_response", "show_tensor_diagram"].includes(call.toolName)) {
+	if (target.editing && ["pose_question", "grade_response", "show_tensor_diagram", "show_slide"].includes(call.toolName)) {
 		return { text: "An Ask revision may only revise its existing target cell; creating cells or recording feedback is not allowed.", isError: true };
 	}
 	if (call.toolName === "revise_cell") {
@@ -197,6 +222,17 @@ export async function runHostTool(
 		return result.ok
 			? { text: "Revision staged for the existing cell. End your turn without a separate reply to commit it." }
 			: { text: result.error, isError: true };
+	}
+	if (call.toolName === "show_slide") {
+		const args = (call.arguments ?? {}) as { title?: unknown; body?: unknown };
+		const problems = validateSlide(args);
+		if (problems.length > 0) return { text: `Slide not shown: ${problems.join("; ")}. Split the idea into smaller steps and show the first.`, isError: true };
+		const result = target.addSlide({ title: String(args.title).trim(), body: String(args.body).trim() });
+		if (!result.ok) return { text: result.error, isError: true };
+		return { text: `Slide shown as cell ${result.id}; the learner sees it now. Pose at most one check for it with pose_question, then end your turn without writing anything else.` };
+	}
+	if ((call.toolName === "pose_question" || call.toolName === "show_tensor_diagram") && target.slideRequired) {
+		return { text: "This deck turn has no slide yet: call show_slide first, then add the check or diagram to it.", isError: true };
 	}
 	if (call.toolName === "pose_question") {
 		const { question, problems } = validateQuestion(

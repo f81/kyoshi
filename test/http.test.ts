@@ -197,6 +197,27 @@ test("notebook CRUD: create, get, patch, patch-invalid, get-missing", async () =
 	expect(missing.status).toBe(404);
 });
 
+test("decks are created by format; Continue is for decks only", async () => {
+	const deckRes = await api(server, "/api/notebooks", { method: "POST", body: JSON.stringify({ format: "deck" }) });
+	expect(deckRes.status).toBe(201);
+	const deck = (await deckRes.json()) as Notebook;
+	expect(deck.format).toBe("deck");
+	const listed = (await (await api(server, "/api/workspace")).json()) as { notebooks: NotebookMeta[] };
+	expect(listed.notebooks.find((n) => n.id === deck.id)?.format).toBe("deck");
+
+	const bad = await api(server, "/api/notebooks", { method: "POST", body: JSON.stringify({ format: "slides" }) });
+	expect(bad.status).toBe(400);
+	const plain = (await (await api(server, "/api/notebooks", { method: "POST" })).json()) as Notebook;
+	expect(plain.format).toBe("notebook");
+
+	const notDeck = await api(server, `/api/notebooks/${plain.id}/continue`, { method: "POST", body: JSON.stringify({ slideId: "c_x" }) });
+	expect(notDeck.status).toBe(400);
+	const unknownSlide = await api(server, `/api/notebooks/${deck.id}/continue`, { method: "POST", body: JSON.stringify({ slideId: "c_x" }) });
+	expect(unknownSlide.status).toBe(400);
+	const noSlide = await api(server, `/api/notebooks/${deck.id}/continue`, { method: "POST", body: JSON.stringify({}) });
+	expect(noSlide.status).toBe(400);
+});
+
 test("teaching mode PATCH persists, publishes metadata, and validates atomically", async () => {
 	const created = await api(server, "/api/notebooks", { method: "POST" });
 	const notebook = (await created.json()) as Notebook;

@@ -624,6 +624,23 @@ svg[id^="ky-mermaid-"] foreignObject .katex {
 .rail-new:hover {
 	border-color: var(--line-strong);
 }
+.rail-new-row {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 0.375rem;
+	margin: 0 0 0.5rem;
+}
+.rail-new-row .rail-new {
+	margin: 0;
+	padding: 0.5rem 0.625rem;
+	white-space: nowrap;
+}
+.rail-item-deck {
+	display: inline-block;
+	vertical-align: -2px;
+	margin-right: 0.375rem;
+	color: var(--mut);
+}
 /* VS Code-style view switcher: icon tabs with an underline on the active one. */
 .rail-tabs {
 	display: flex;

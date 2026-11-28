@@ -35,6 +35,7 @@ export function Composer({
 	onAgent,
 	onRevisionSubmission,
 	onNeedAgent,
+	slideId,
 }: {
 	notebookId: string;
 	text: string;
@@ -54,6 +55,8 @@ export function Composer({
 	onRevisionSubmission: (submission: RevisionSubmission | null) => void;
 	/** Called when a send fails because the workspace has no agent yet. */
 	onNeedAgent: () => void;
+	/** On a deck, the slide being viewed: the teacher revises it or shows a detour slide. */
+	slideId?: string;
 }) {
 	const [conflict, setConflict] = useState(false);
 	const [busy, setBusy] = useState(false);
@@ -142,6 +145,7 @@ export function Composer({
 				parentId: anchor?.parentId,
 				quote: anchor?.quote,
 				attachments,
+				...(slideId && !anchor ? { slideId } : {}),
 			});
 			setText("");
 			pending.clear();
@@ -238,7 +242,7 @@ export function Composer({
 						ref={inputRef}
 						{...mentions.inputProps}
 						className="composer-input"
-						placeholder={anchor?.quote ? "What should be clearer here?" : anchor ? "Ask a follow-up…" : docked ? "Ask a follow-up, or request a new lesson…" : "Ask for a lesson or practice… Type @ to mention a file"}
+						placeholder={anchor?.quote ? "What should be clearer here?" : anchor ? "Ask a follow-up…" : slideId ? "Ask about this slide, or anything else…" : docked ? "Ask a follow-up, or request a new lesson…" : "Ask for a lesson or practice… Type @ to mention a file"}
 						value={text}
 						onChange={(next) => {
 							setText(next);

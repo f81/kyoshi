@@ -46,6 +46,10 @@ function makeTarget(frames: RpcFrame[], root: string): HostToolTarget {
 		addTensorDiagram(): string {
 			return newId("c_");
 		},
+		slideRequired: false,
+		addSlide(): { ok: true; id: string } {
+			return { ok: true, id: newId("c_") };
+		},
 		recordFeedback(): { ok: false; error: string } {
 			return { ok: false, error: "fixture has no notebook" };
 		},

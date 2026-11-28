@@ -82,6 +82,7 @@ These encode turn semantics, not rendering — leave them alone unless your kind
 - `App.tsx` / `Thread.tsx`: `prompt` is learner-authored; any other kind counts as assistant output for the activity line; "Thinking…" checks for a streaming `content` cell.
 - `turns.ts`: streams text only into `content` cells; answers/grading only for `question` cells.
 - `store.ts` export header and thread quoting are kind-agnostic.
+- Decks: `turns.ts` places `slide` cells at the end of the notebook and holds prose in deck prompt/Continue turns; `src/shared/deck.ts` groups cells into slides (a slide owns the cells after it), and `web/src/deck/DeckView.tsx` renders the current slide's cells through the same `CellFrame`/`CellContent`. A new kind works in decks automatically; it only needs `show_slide`-style rules if it should start a slide.
 
 ## Ideas mapped to this structure
 

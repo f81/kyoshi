@@ -71,7 +71,7 @@ src/server/mcp.ts           # protected loopback host-tool dispatch
 src/server/mcp-bridge.ts    # MCP stdio entrypoint launched by ACP agents
 src/server/turns.ts         # TurnRunner: agent events -> cells, SSE fan-out, answer batching
 src/server/mcq-verifier.ts  # verifyMcq: fresh ACP blind solve + key/explanation review
-src/server/tools.ts         # TOOL_DEFS + handlers (pose_question, grade_response, show_tensor_diagram, revise_cell)
+src/server/tools.ts         # TOOL_DEFS + handlers (pose_question, grade_response, show_tensor_diagram, revise_cell, show_slide)
 src/server/http.ts          # Bun.serve routes, host/origin guard, static SPA
 src/server/sources.ts       # workspace file listing + guarded raw reads
 src/shared/types.ts         # browser-safe types
@@ -80,6 +80,9 @@ src/shared/grading/index.ts # gradeMcq, gradeShort, validateQuestion
 src/shared/outline.ts       # extractOutline (server export + UI)
 src/shared/math/{math-delims.ts,content-reader.ts}  # ported from learnharness
 prompts/teacher.md, prompts/teacher-adhd.md   # teaching instructions sent to every agent
+prompts/deck.md             # appended to the teaching instructions in decks
+src/shared/deck.ts          # groupSlides, slideStatus, validateSlide (decks)
+web/src/deck/               # DeckView: the one-slide-at-a-time stage
 web/                        # Vite root: index.html, vite.config.ts, src/**, public/fonts/*.woff2
 dist/web/                   # build output served by `kyoshi serve`
 test/**                     # bun tests + fixtures
@@ -115,9 +118,9 @@ test/**                     # bun tests + fixtures
 ### 3. Shared types (`src/shared/types.ts`)
 ```ts
 export type CellId = string; // "c_" + Date.now().toString(36) + "_" + 6 random hex; notebook ids use "nb_" + same
-export interface NotebookMeta { id: string; title: string; createdAt: string; updatedAt: string }
+export interface NotebookMeta { id: string; title: string; teachingMode: "standard" | "adhd"; format: "notebook" | "deck"; createdAt: string; updatedAt: string }
 export interface Notebook extends NotebookMeta { version: 1; cells: Cell[]; turns: Record<string, Turn> }
-export interface Turn { id: string; kind: "prompt" | "answers"; parentId?: CellId;
+export interface Turn { id: string; kind: "prompt" | "answers" | "continue"; parentId?: CellId;
   status: "running" | "completed" | "aborted" | "error"; error?: string; answersReported?: boolean /* legacy */; after?: CellId /* answered question */;
   edit?: { cellId: CellId; quote?: string; request: string; updated?: boolean };
   activity: { toolCallId: string; tool: string; label: string; status: "running" | "done" | "error" }[] }
@@ -171,7 +174,7 @@ Cell ordering, revisions, and legacy threading:
 **Notebook MCP tools:**
 - The agent launches `bun src/server/mcp-bridge.ts` via its standard ACP `mcpServers` list. The bridge exposes `initialize`, `tools/list`, `tools/call`, and `ping` over newline-delimited JSON-RPC.
 - A random bearer token authenticates requests to a loopback-only server. Tools dispatch into the live turn runner only during an active, uncancelled prompt. Invalid/unknown tool calls return MCP errors, not fake success.
-- Kyoshi advertises workspace-contained read-only file access and approves read/search/fetch/thought or notebook-tool permission requests once; mutating/execute requests are rejected. The file handler shares the source preview's realpath/hidden-path guard. **This is not an agent sandbox:** commands run locally with the user's permissions, and an agent may execute its own tools without consulting the client. Configure only trusted agents.
+- Kyoshi advertises workspace-contained read-only file access and approves read/search/fetch/thought or notebook-tool permission requests once; mutating/execute requests are rejected. Agents that mount MCP tools as shell commands ask for an `execute` grant; Kyoshi approves one only when the command line is a single plain command (no operators, redirections, substitutions, or expansions outside single quotes) whose bare program name is a notebook tool, possibly MCP-prefixed (`mcp__kyoshi_pose_question`). The file handler shares the source preview's realpath/hidden-path guard. **This is not an agent sandbox:** commands run locally with the user's permissions, and an agent may execute its own tools without consulting the client. Configure only trusted agents.
 
 **Workspace agent setting:**
 - Open the header's **Workspace agent settings** gear; it works even when the current command is missing/broken, and the app opens it on load while `agentCommand` is `null`.
@@ -265,6 +268,18 @@ Cell ordering, revisions, and legacy threading:
   - Then continue per your teaching mode — next step if it landed, re-explain differently or break it into smaller steps if it did not.
   ```
 
+### 5.1 Decks (`format: "deck"`)
+A deck is a notebook shown one slide at a time (inspired by regexlearn's lessons): one idea, at most one check, then Continue. The format is chosen at creation (`POST /api/notebooks {format}`), fixed for the notebook's life, independent of the teaching mode, and backfilled to `"notebook"` on load. The data model is the same notebook of cells; a `slide` cell (`{title, body}`) starts each slide and owns the cells after it up to the next slide (its check, diagrams, and answer feedback). `groupSlides` (`src/shared/deck.ts`) groups top-level cells this way; a prompt cell becomes the "You asked" chip of the slide after it.
+
+Slides are never written ahead. The runner enforces it:
+- **`show_slide`** (deck-only; notebooks' agents don't get it, `hostToolsFor`): `validateSlide` rejects a title over 60 characters, more than 120 words of prose (fenced blocks and display math not counted), or more than one mermaid diagram or display-math block, telling the agent to split the idea. **One slide per turn**; a second call is rejected. A slide is always appended at the end of the notebook, even from an in-place answers turn.
+- **Prompt and Continue turns** hold streamed prose off the notebook and reject `pose_question`/`show_tensor_diagram` until `show_slide` is called. Held prose is discarded once a slide is shown; a completed turn that showed none turns its prose into the slide (title from its first heading, else `Notes`), or fails with `The teacher showed no slide.` when there is no prose. Prose after a slide is dropped.
+- **Answers turns** keep their feedback prose under the answered question on its slide. The answer message tells the agent that a landed answer stops there (the learner presses Continue) and a miss gets one retry slide with a new check; a question on an earlier slide gets feedback only.
+- **Continue / Skip** (`POST /api/notebooks/:id/continue {slideId}` → `TurnRunner.continueDeck`): 409 while busy, 400 for a notebook or unknown slide. A `continue` turn with no prompt cell sends `[kyoshi] The learner finished slide <id> "<title>" and pressed Continue.`, or, with an unanswered check on that slide, `…skipped the check on … (cell <id>) without answering and pressed Skip. Move on, but do not treat that step as learned.`, then asks for the next slide.
+- **Composer prompts decide between revising and a detour.** `POST /prompt` with `slideId` (the slide being viewed; no quote, parent, attachments, or leading `/`) stages the prompt cell instead of creating it and pre-stages a revision of that slide's body. The message gives the slide and request and asks the agent to either weave a short answer into the slide with `revise_cell` (e.g. a `> [!note] Refresher` callout) or show a detour slide. The first `revise_cell` sets `turn.edit = {cellId: slideId, request}` (broadcast, so the slide shows its revision card) and the turn commits like an Ask revision, with no prompt cell. The first `show_slide` drops the staged revision, appends the prompt cell, then the slide; `revise_cell` is rejected after that. A turn that does neither keeps the prompt cell.
+- Explicit Ask (cell toolbar or selected text) is an ordinary Ask revision of that slide or cell.
+- The ACP session record stores `format`; a session is reloaded only when command, teaching mode, and format match. `prompts/deck.md` is appended to the teaching prompt for decks.
+
 ### 6. Host tools (`src/server/tools.ts`)
 `TOOL_DEFS`:
 1. **`pose_question`** (label `Pose question`)
@@ -291,6 +306,8 @@ Cell ordering, revisions, and legacy threading:
    - Require one unique exact match of `oldText` in the current staged source, including overlapping matches when checking ambiguity. Reject missing/ambiguous matches and identical old/new text with `isError:true`. Empty `oldText` is allowed only for an empty source, such as a tensor with no caption.
    - Replace that passage in the staged source. Multiple calls compose against earlier staged changes, without mutating, saving, or broadcasting the live target. Successful tool output asks the agent to end its turn without a separate reply; final completion performs the commit described above.
    - During a revision, reject `pose_question`, `show_tensor_diagram`, and `grade_response` before they can mutate the notebook.
+
+5. **`show_slide`** (label `Show slide`, decks only): `{title:string, body:string}`, both required. Rules in §5.1. Success returns `Slide shown as cell <id>; the learner sees it now. Pose at most one check for it with pose_question, then end your turn without writing anything else.`
 
 `TurnRunner` is the `onHostToolCall` handler and dispatches on `toolName`. An unknown name returns `isError` with `Unknown host tool <name>`.
 
@@ -378,12 +395,13 @@ Structural validation (`validateQuestion`) cannot catch a key or explanation tha
 | `GET /api/workspace/settings` | `{agentCommand}` for this workspace; `null` until an agent is chosen |
 | `PATCH /api/workspace/settings` | `{agentCommand}` or `{agentId}` (`agents.json` id whose CLI is already installed) → persisted settings; 400 invalid command/id type, unknown id, or agent not runnable here; 502 list failure; 409 `workspace_busy` |
 | `GET /api/agents` | `{agents: RegistryAgent[]}` from the agent list; 502 with the reason when neither the hosted nor the bundled list loads |
-| `POST /api/notebooks` | 201 `Notebook` |
+| `POST /api/notebooks` | optional `{format: "notebook" \| "deck"}` → 201 `Notebook`; 400 for another format |
 | `GET /api/notebooks/:id` | `Notebook` or 404 |
 | `PATCH /api/notebooks/:id` | `{title}` 1-120 chars, else 400 → meta |
 | `DELETE /api/notebooks/:id` | 204; 409 while a turn is running |
-| `POST /api/notebooks/:id/prompt` | `{text (0-20000 chars; ≥1 without attachments), parentId?, quote?:{cellId,text}, attachments?:[{name,mimeType,data(base64)}]}` → 202 `{turnId}`; 400 for bad/oversized attachments (max 10, 20 MB each, 50 MB total) or an unknown referenced cell; 409 `turn_running` or `agent_not_configured`; 502 `agent_start_failed: <msg>` |
+| `POST /api/notebooks/:id/prompt` | `{text (0-20000 chars; ≥1 without attachments), parentId?, quote?:{cellId,text}, attachments?:[{name,mimeType,data(base64)}], slideId? (decks, §5.1)}` → 202 `{turnId}`; 400 for bad/oversized attachments (max 10, 20 MB each, 50 MB total) or an unknown referenced cell; 409 `turn_running` or `agent_not_configured`; 502 `agent_start_failed: <msg>` |
 | `GET /api/attachments/:notebookId/:file` | a stored prompt attachment, with the same sandbox CSP/type handling as `/api/sources/assets` |
+| `POST /api/notebooks/:id/continue` | `{slideId}` → 202 `{turnId}` (decks, §5.1); 400 not a deck / unknown slide; 409 `turn_running` or `agent_not_configured` |
 | `POST /api/notebooks/:id/abort` | 204 |
 | `POST /api/notebooks/:id/cells/:cellId/response` | `{type:"mcq",selected:number[]}` \| `{type:"short",input}` \| `{type:"grid",inputs:string[][]}` \| `{type:"order",order:number[]}` \| `{type:"match",selected:(number\|null)[]}` \| `{type:"free",text}` \| `{type:"parts",answers:(one of the others per part)[]}` → updated cell; 400 `payload does not match question` |
 | `GET /api/notebooks/:id/events` | SSE: `snapshot` first, then `ServerEvent`s as `data: <json>\n\n`; `: ping` every 15 s |
@@ -404,6 +422,8 @@ Structural validation (`validateQuestion`) cannot catch a key or explanation tha
 8. **Question authoring and verification.** Work the problem before writing options, using tools for arithmetic, and make every field follow from that one solution (givens, options, correct flags, keys, explanation, rubric, model answer); a value belongs in `short` (several in a `grid`), never among options. Every `mcq` and `match` (a match as the select-all question of its pairings), including each such part read after its shared setup, is published only after a fresh configured agent — no teacher prompt, notebook history, or Kyoshi tools — solves it blind and then reviews the options, key, and explanation. Publication is fail-closed: any disagreement, ambiguity, verifier error, timeout, or unreadable result rejects it and nothing is added. The same re-verification gates a prompt revision of a question with options against the unchanged options/key/explanation. A rejection is an authoring error: correct the whole question or switch to `short`/`free`; never retrofit the givens to defend a key or treat the rejected question as a learner misconception. The prompt states explicitly that this check is not a guarantee.
 
 `teacher-adhd.md` (ADHD mode) keeps the same tools and contract with smaller cells and lighter presentation, and includes the same teach loop ("one step, one check, then adapt") sized to its cell limits; outside teach mode it teaches directly without mandatory checks. Both prompts explicitly teach the in-place Ask protocol, exact replacement rules, editable-field limits, preservation of learner work, staged commit/abort behavior, prohibition on new cells or grading during revisions, and the solve-first, fail-closed MCQ publication/revision contract above. Both require formal, textbook-style headings (short noun phrases naming the concept; no conversational "you/we", questions, or clause-style titles) in every mode.
+
+`deck.md` is appended to either teaching prompt in decks: a slide is one teach-loop step cut smaller (one idea, about 40–100 words, at most one example, diagram, or display-math block, at most one check); exactly one `show_slide` per turn with no prose outside tools and no teasers of later slides; an optional overview slide of at most five bullets; Continue/Skip/answer branching (right → stop after feedback; wrong → retry slide that re-explains differently; wrong again → smaller sub-step or prerequisite); the revise-in-place vs. detour choice for typed questions; a short summary slide at the end. Both teacher prompts say `show_slide` exists only in decks.
 
 Neither teaching mode requires agent-private subagents or a `task` tool. Notebook tool definitions remain centralized in `src/server/tools.ts` and are exposed through MCP for every ACP agent.
 
@@ -512,6 +532,8 @@ Neither teaching mode requires agent-private subagents or a `task` tool. Noteboo
   - Layout (`src/shared/tensor-layout.ts`, browser-safe so the tool can size-check): columns by longest path, dummy segments for long edges, barycentric sweeps + isotonic regression for rows; a column gap widens with the steepest ribbon crossing it (capped) so fan-outs stay legible. Each axis is a nested band (outermost widest) with a coloured upper rim; ops morph the stack when axes appear or vanish. Unconsumed values are outputs on the right edge.
   - Sizing: the SVG fills the column, never above 100% and never below 70% (`TENSOR_DIAGRAM_MIN_SCALE`); wider diagrams scroll horizontally inside the card, with a fade on whichever side is clipped. Height follows the aspect ratio; the page never scrolls sideways.
   - Below the SVG: an axis legend and the Markdown caption. Unparseable source (hand-edited notebooks) shows the errors and the source. Export: title + a ```` ```tensor ```` fence + caption; outline entry kind `figure`.
+- **`SlideView`** (`kind:"slide"`, `{title, body}`): a `Slide` section label, the title as a 1.5rem h2, and the body through `<Markdown>` in `.prose-k` (math, mermaid, callouts, code all work). Revisable field: `body`. Export: `---`, `## <title>`, the body. Outline: level 1, kind `slide`.
+- **Deck stage** (`web/src/deck/DeckView.tsx`, replaces the cell list when `format === "deck"`): one slide at a time, entering with a 220 ms slide/fade (none under `prefers-reduced-motion`). Its "You asked" chip, slide and attached cells render through the usual `CellFrame` + `CellContent` (no `[n]` numbers), so Ask, Copy, selection "Ask about this", revision cards and change marks work unchanged; the slide reads larger (1.875rem title, 17.5px body). A sticky footer above the composer holds a progress bar (one segment per slide, clickable, green when its latest check is right, amber when wrong or partial, muted while open or awaiting feedback, outlined when current), ← / `n / N` / →, and on the last slide **Continue** (or a secondary **Skip** while its check is open; disabled while a turn runs, replaced by `Preparing the next slide…` while one is written). On earlier slides it reads **Next**. ←/→ keys move outside inputs. The viewed slide persists in `localStorage["kyoshi.deck:<id>"]`; it follows a new slide when the learner was on the last one, otherwise a `New slide →` pill appears. Outline/search jumps select the slide holding the anchor first; word search only covers the rendered slide. The composer sends the viewed `slideId` (placeholder `Ask about this slide, or anything else…`). The Notebooks tab has `+ New notebook` and `+ New deck` side by side, and decks carry a small deck icon in the list.
 - **Thread:** below its root, a container indented 1.5rem with a 1px `--timeline-line` left border. Thread cells use the same components without cell numbers. The footer has a `Reply in thread` button.
 
 **Ask flow:**
@@ -581,6 +603,9 @@ Prerequisites:
      - Exercise each allowed field, including answered questions and empty tensor captions; options, answers, responses, feedback, diagram source, and legacy thread parents stay unchanged.
      - Ambiguous (including overlapping), missing, empty-on-nonempty, malformed, or no-op edits fail without changes. Abort after staged replacements, model error, and failed persistence all retain the original; completed-without-change reports an error. `parentId` without `quote` still creates an ordinary legacy reply.
    - `test/store.test.ts`: the export renders a parts check (part options, explanation, model answer, per-part summary) and grid (table of keys and given values), order (numbered list), and match (`item → **choice**`) parts with their answer summaries; loading upgrades legacy string `parts` into a parts check, splitting an answered one's joined text per part and folding an unsplittable one into a single written question.
+   - `test/deck.test.ts`: `groupSlides` attaches checks and feedback to their slide and prompt cells to the next slide; `slideStatus` reads open/latest verdict/pending; `validateSlide` limits words, diagrams and display math but not fenced code.
+   - Deck turns (`test/turns.test.ts`): one slide per turn, checks need the slide first, oversized slides and held prose are rejected/dropped; prose without a slide becomes the slide; Continue/Skip create no prompt cell (Skip names the open check) and only decks continue; a wrong answer keeps feedback under the question and adds a retry slide; a typed question becomes an in-place slide revision (lazy `turn.edit`, no prompt cell) or a detour slide after its prompt cell (then `revise_cell` is rejected); only decks get `show_slide`.
+   - `test/store.test.ts` / `test/http.test.ts`: legacy notebooks load as `format:"notebook"`; slide export; `POST /api/notebooks {format:"deck"}`, a bad format is 400, `/continue` is 400 on a notebook, an unknown slide, or a missing id.
    - `test/outline.test.ts`: markdown ``"## A\n```\n## not\n```\n### B"`` gives `A` (level 2, `-h0`) and `B` (level 3, `-h1`). A thread cell is excluded, and its root has `threadCount: 1`.
    - `test/workspace.test.ts`:
      - A second `initWorkspace` leaves `config.json` unchanged.

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { HostToolCall, HostToolResult, PromptOutcome, RpcAgentState, RpcFrame, RpcModel } from "../src/server/agent.ts";
 import { NotebookStore } from "../src/server/store.ts";
-import { runHostTool } from "../src/server/tools.ts";
+import { hostToolsFor, runHostTool } from "../src/server/tools.ts";
 import { TurnError, TurnRunner } from "../src/server/turns.ts";
 import type { Question } from "../src/shared/cells/question.ts";
 import type { Cell, Notebook, ServerEvent, TeachingMode } from "../src/shared/types.ts";
@@ -1100,5 +1100,198 @@ describe("TurnRunner", () => {
 		await change;
 		await status;
 		expect(box.spawnedModes).toEqual(["standard", "adhd"]);
+	});
+});
+
+describe("TurnRunner decks", () => {
+	const slideArgs = (title: string, body = `The idea of ${title}.`) => ({ title, body });
+	const call = (toolName: string, args: unknown): HostToolCall => ({ toolName, arguments: args }) as unknown as HostToolCall;
+
+	test("a deck prompt shows exactly one slide and its check; held prose is dropped and checks need the slide first", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook("deck");
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Let me plan five slides…" } },
+			{ type: "host_tool_call", id: "h1", toolCallId: "tc1", toolName: "pose_question", arguments: mcqQuestion("check") },
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Done, posted." } },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		await runner.startPrompt({ text: "teach me Bayes" });
+		const early = await runHostTool(call("pose_question", mcqQuestion("early")), runner);
+		expect(early.isError).toBe(true);
+		expect(early.text).toContain("show_slide first");
+		const tooLong = await runHostTool(call("show_slide", slideArgs("Prior", "word ".repeat(200))), runner);
+		expect(tooLong.isError).toBe(true);
+		expect(tooLong.text).toContain("at most 120");
+		const shown = await runHostTool(call("show_slide", slideArgs("Prior")), runner);
+		expect(shown.isError).toBeUndefined();
+		const second = await runHostTool(call("show_slide", slideArgs("Likelihood")), runner);
+		expect(second.isError).toBe(true);
+		expect(second.text).toContain("One slide per turn");
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+
+		expect(notebook.cells.map((c) => c.kind)).toEqual(["prompt", "slide", "question"]);
+		expect(notebook.cells[1]).toMatchObject({ kind: "slide", title: "Prior", body: "The idea of Prior." });
+		const markdown = await Bun.file(path.join(kyoshiDir, "notebooks", `${notebook.id}.md`)).text();
+		expect(markdown).toContain("---\n\n## Prior\n\nThe idea of Prior.");
+		expect(markdown).not.toContain("plan five slides");
+	});
+
+	test("prose written without show_slide becomes the turn's slide", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook("deck");
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "## Base rates\n\nMost tests are rare-event tests." } },
+			{ type: "message_end", message: { role: "assistant" } },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		await runner.startPrompt({ text: "start" });
+		await box.connection!.play();
+		await awaitTurnEnd(runner);
+		expect(notebook.cells.map((c) => c.kind)).toEqual(["prompt", "slide"]);
+		expect(notebook.cells[1]).toMatchObject({ title: "Base rates", body: "Most tests are rare-event tests." });
+		expect(Object.values(notebook.turns)[0]?.status).toBe("completed");
+	});
+
+	test("Continue and Skip start a turn without a prompt cell; only decks continue", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook("deck");
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "host_tool_call", id: "h1", toolCallId: "tc1", toolName: "show_slide", arguments: slideArgs("Prior") },
+			{ type: "host_tool_call", id: "h2", toolCallId: "tc2", toolName: "pose_question", arguments: mcqQuestion("check") },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		await runner.startPrompt({ text: "teach me" });
+		const fake = box.connection!;
+		await fake.play();
+		await awaitTurnEnd(runner);
+		const slide = notebook.cells[1]!;
+
+		fake.prepareTurn([
+			{ type: "host_tool_call", id: "h3", toolCallId: "tc3", toolName: "show_slide", arguments: slideArgs("Likelihood") },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		const { turnId } = await runner.continueDeck(slide.id);
+		expect(fake.messages.at(-1)).toContain("skipped the check");
+		expect(fake.messages.at(-1)).toContain(notebook.cells[2]!.id);
+		await fake.play();
+		await awaitTurnEnd(runner);
+		expect(notebook.turns[turnId]?.kind).toBe("continue");
+		expect(notebook.cells.map((c) => c.kind)).toEqual(["prompt", "slide", "question", "slide"]);
+
+		fake.prepareTurn([{ type: "prompt_result", status: "completed" }]);
+		await runner.continueDeck(notebook.cells[3]!.id);
+		expect(fake.messages.at(-1)).toContain("pressed Continue");
+		await fake.play();
+		await awaitTurnEnd(runner);
+		expect(Object.values(notebook.turns).at(-1)).toMatchObject({ status: "error", error: "The teacher showed no slide." });
+
+		await expect(runner.continueDeck("c_missing")).rejects.toMatchObject({ status: 400 });
+		const plain = await store.createNotebook();
+		const other = makeRunner(plain, kyoshiDir, []).runner;
+		await expect(other.continueDeck("c_any")).rejects.toMatchObject({ status: 400, code: "not a deck" });
+	});
+
+	test("a wrong answer keeps its feedback on the slide and adds a retry slide; prose after it is dropped", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook("deck");
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "host_tool_call", id: "h1", toolCallId: "tc1", toolName: "show_slide", arguments: slideArgs("Prior") },
+			{ type: "host_tool_call", id: "h2", toolCallId: "tc2", toolName: "pose_question", arguments: mcqQuestion("check") },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		await runner.startPrompt({ text: "teach me" });
+		const fake = box.connection!;
+		await fake.play();
+		await awaitTurnEnd(runner);
+		fake.prepareTurn([
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Not quite: B ignores the base rate." } },
+			{ type: "host_tool_call", id: "h3", toolCallId: "tc3", toolName: "show_slide", arguments: slideArgs("Prior, again") },
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Here is a retry." } },
+			{ type: "host_tool_call", id: "h4", toolCallId: "tc4", toolName: "pose_question", arguments: mcqQuestion("retry") },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		await runner.answer(notebook.cells[2]!.id, { type: "mcq", selected: [1] });
+		await fake.play();
+		await awaitTurnEnd(runner);
+		expect(fake.messages.at(-1)).toContain("This is a deck");
+		expect(notebook.cells.map((c) => c.kind)).toEqual(["prompt", "slide", "question", "content", "slide", "question"]);
+		expect(notebook.cells[3]).toMatchObject({ markdown: "Not quite: B ignores the base rate." });
+		expect(notebook.cells.some((c) => c.kind === "content" && c.markdown.includes("retry"))).toBe(false);
+	});
+
+	test("a composer question the agent answers inside the viewed slide revises it in place with no prompt cell", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook("deck");
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "host_tool_call", id: "h1", toolCallId: "tc1", toolName: "show_slide", arguments: slideArgs("Prior", "The prior is P(A).") },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		await runner.startPrompt({ text: "teach me" });
+		const fake = box.connection!;
+		await fake.play();
+		await awaitTurnEnd(runner);
+		const slide = notebook.cells[1]!;
+
+		fake.prepareTurn([
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Sure!" } },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		const { turnId } = await runner.startPrompt({ text: "what does P(A) mean again?", slideId: slide.id });
+		expect(fake.messages.at(-1)).toContain("viewing the deck slide");
+		expect(notebook.turns[turnId]?.edit).toBeUndefined();
+		const revised = await runHostTool(call("revise_cell", { oldText: "P(A).", newText: "P(A).\n\n> [!note] Refresher\n> P(A) is how likely A is before any evidence." }), runner);
+		expect(revised.isError).toBeUndefined();
+		expect(notebook.turns[turnId]?.edit).toMatchObject({ cellId: slide.id, request: "what does P(A) mean again?" });
+		expect((await runHostTool(call("show_slide", slideArgs("Detour")), runner)).isError).toBe(true);
+		await fake.play();
+		await awaitTurnEnd(runner);
+
+		expect(notebook.cells.map((c) => c.kind)).toEqual(["prompt", "slide"]);
+		expect(notebook.cells[1]).toMatchObject({ id: slide.id, body: expect.stringContaining("[!note] Refresher") });
+		expect(notebook.turns[turnId]).toMatchObject({ status: "completed", edit: { updated: true, previous: "The prior is P(A)." } });
+		const markdown = await Bun.file(path.join(kyoshiDir, "notebooks", `${notebook.id}.md`)).text();
+		expect(markdown).toContain("Refresher");
+	});
+
+	test("a composer question the agent answers with a detour slide shows the question on that slide", async () => {
+		const kyoshiDir = await tempDir();
+		const store = new NotebookStore(kyoshiDir);
+		const notebook = await store.createNotebook("deck");
+		const { runner, box } = makeRunner(notebook, kyoshiDir, [
+			{ type: "host_tool_call", id: "h1", toolCallId: "tc1", toolName: "show_slide", arguments: slideArgs("Prior") },
+			{ type: "prompt_result", status: "completed" },
+		]);
+		await runner.startPrompt({ text: "teach me" });
+		const fake = box.connection!;
+		await fake.play();
+		await awaitTurnEnd(runner);
+		const slide = notebook.cells[1]!;
+
+		fake.prepareTurn([{ type: "prompt_result", status: "completed" }]);
+		await runner.startPrompt({ text: "how does this relate to spam filters?", slideId: slide.id });
+		expect(notebook.cells.map((c) => c.kind)).toEqual(["prompt", "slide"]);
+		expect((await runHostTool(call("show_slide", slideArgs("Spam filters")), runner)).isError).toBeUndefined();
+		const late = await runHostTool(call("revise_cell", { oldText: "Prior", newText: "Prior!" }), runner);
+		expect(late.isError).toBe(true);
+		expect(late.text).toContain("already showed a slide");
+		await fake.play();
+		await awaitTurnEnd(runner);
+
+		expect(notebook.cells.map((c) => c.kind)).toEqual(["prompt", "slide", "prompt", "slide"]);
+		expect(notebook.cells[2]).toMatchObject({ text: "how does this relate to spam filters?" });
+		expect(notebook.cells[1]).toMatchObject({ body: "The idea of Prior." });
+		await expect(runner.startPrompt({ text: "x", slideId: "c_missing" })).rejects.toMatchObject({ status: 400 });
+	});
+
+	test("only decks get show_slide", () => {
+		expect(hostToolsFor("deck").map((t) => t.name)).toContain("show_slide");
+		expect(hostToolsFor("notebook").map((t) => t.name)).not.toContain("show_slide");
 	});
 });

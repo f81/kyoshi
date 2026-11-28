@@ -93,6 +93,7 @@ function sampleNotebook(): Notebook {
 		id: newId("nb_"),
 		title: "Bayes",
 		teachingMode: "standard",
+		format: "notebook",
 		createdAt: now,
 		updatedAt: now,
 		version: 1,
@@ -210,6 +211,28 @@ describe("NotebookStore", () => {
 			expect(b!.question).toEqual(parts as never);
 			expect(c!.question).toEqual({ type: "free", prompt: "Setup\n\n**(a)** Why?\n\n**(b)** When?", rubric: "r", modelAnswer: "m" });
 			expect(c!.response).toEqual({ type: "free", text: "hand-edited", at });
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("legacy notebooks load as the notebook format; decks keep theirs and export slides", async () => {
+		const dir = await tmp();
+		try {
+			const store = new NotebookStore(dir);
+			const notebook = await store.createNotebook();
+			const file = path.join(dir, "notebooks", `${notebook.id}.json`);
+			const { format: _format, ...legacy } = notebook;
+			await writeFile(file, JSON.stringify(legacy));
+			expect((await store.loadNotebook(notebook.id))?.format).toBe("notebook");
+			expect((await store.listNotebooks())[0]?.format).toBe("notebook");
+
+			const deck = await store.createNotebook("deck");
+			deck.cells.push({ id: "c_s", createdAt: deck.createdAt, turnId: "t_1", kind: "slide", title: "Prior", body: "The prior is $P(A)$." });
+			await store.saveNotebook(deck);
+			expect((await store.loadNotebook(deck.id))?.format).toBe("deck");
+			const markdown = await readFile(path.join(dir, "notebooks", `${deck.id}.md`), "utf8");
+			expect(markdown).toContain("---\n\n## Prior\n\nThe prior is $P(A)$.\n");
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}

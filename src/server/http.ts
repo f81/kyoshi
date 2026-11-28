@@ -156,6 +156,7 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 					id,
 					title: "Untitled notebook",
 					teachingMode: "standard",
+					format: "notebook",
 					createdAt: now,
 					updatedAt: now,
 					version: 1,
@@ -244,7 +245,10 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 		if (segs[1] === "notebooks") {
 			if (settingsChanging) return errorResponse("workspace_busy", 409);
 			if (segs.length === 2 && req.method === "POST") {
-				return json(await store.createNotebook(), 201);
+				const body = (await readJson(req)) as { format?: unknown } | null;
+				const format = body?.format ?? "notebook";
+				if (format !== "notebook" && format !== "deck") return errorResponse("format must be notebook or deck", 400);
+				return json(await store.createNotebook(format), 201);
 			}
 			const id = segs[2];
 			if (!id) return errorResponse("missing notebook id", 400);
@@ -277,7 +281,7 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 			}
 			if (segs.length === 4 && segs[3] === "prompt" && req.method === "POST") {
 				const body = (await readJson(req)) as
-					| { text?: unknown; parentId?: unknown; quote?: unknown; attachments?: unknown }
+					| { text?: unknown; parentId?: unknown; quote?: unknown; attachments?: unknown; slideId?: unknown }
 					| null;
 				const files = parseUploads(body?.attachments);
 				if (typeof files === "string") return errorResponse(files, 400);
@@ -297,6 +301,10 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 						return errorResponse("bad quote", 400);
 					}
 					input.quote = { cellId: q.cellId, text: q.text };
+				}
+				if (body?.slideId !== undefined) {
+					if (typeof body.slideId !== "string") return errorResponse("bad slideId", 400);
+					input.slideId = body.slideId;
 				}
 				try {
 					return json(await runner(id).startPrompt(input), 202);
@@ -329,6 +337,17 @@ export async function startServer(opts: StartServerOptions): Promise<KyoshiServe
 					defaults.thinking = next.thinking;
 					for (const other of runners.values()) other.publishAgent();
 					return json(await r.agentStatus());
+				}
+			}
+			if (segs.length === 4 && segs[3] === "continue" && req.method === "POST") {
+				if (!(await store.loadNotebook(id))) return errorResponse("not found", 404);
+				const body = (await readJson(req)) as { slideId?: unknown } | null;
+				if (typeof body?.slideId !== "string") return errorResponse("bad slideId", 400);
+				try {
+					return json(await runner(id).continueDeck(body.slideId), 202);
+				} catch (err) {
+					if (err instanceof TurnError) return errorResponse(err.code, err.status);
+					throw err;
 				}
 			}
 			if (segs.length === 4 && segs[3] === "abort" && req.method === "POST") {

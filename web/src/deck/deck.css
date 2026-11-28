@@ -1,0 +1,177 @@
+/* Deck stage: one slide at a time, footer with progress and Continue. */
+.deck {
+	flex: 1;
+	display: flex;
+	flex-direction: column;
+	min-height: calc(100dvh - 4rem);
+	padding: 2rem 0 0;
+}
+.deck-stage {
+	flex: 1;
+	position: relative;
+	animation: deck-in 220ms ease-out;
+}
+@keyframes deck-in {
+	from { opacity: 0; transform: translateX(12px); }
+	to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+	.deck-stage { animation: none; }
+}
+.deck-cell > .cell {
+	padding: 0.75rem 0;
+}
+.deck-cell:first-of-type > .cell,
+.deck-asked + .deck-cell > .cell {
+	padding-top: 0;
+}
+/* The slide reads larger than notebook prose. */
+.deck-stage .slide-title {
+	font-size: 1.875rem;
+	margin-bottom: 1rem;
+}
+.deck-stage .slide-body {
+	font-size: 17.5px;
+	line-height: 1.75;
+}
+.deck-asked {
+	margin-bottom: 1.25rem;
+	padding: 0.625rem 0.875rem;
+	border-radius: 0.75rem;
+	background: var(--you-bg);
+}
+.deck-asked-text {
+	margin-top: 0.125rem;
+	color: var(--mut2);
+	font-size: 15px;
+	font-weight: 500;
+}
+.deck-pending {
+	padding: 0.25rem 0 0.75rem;
+}
+.deck-new-pill {
+	position: sticky;
+	bottom: 0.5rem;
+	margin: 1rem 0 0 auto;
+	display: flex;
+	width: fit-content;
+}
+
+/* Footer and composer stick to the bottom together. */
+.deck-dock {
+	position: sticky;
+	bottom: 0;
+	z-index: 20;
+	margin-top: 1.5rem;
+	padding-top: 1rem;
+	background: linear-gradient(to top, var(--background) 88%, transparent);
+}
+.deck-dock .composer-docked {
+	position: static;
+	padding-top: 0.75rem;
+	background: none;
+}
+.deck-footer {
+	padding: 0;
+}
+.deck-progress {
+	display: flex;
+	gap: 3px;
+	margin-bottom: 0.625rem;
+}
+.deck-segment {
+	flex: 1 1 0;
+	min-width: 4px;
+	max-width: 3.5rem;
+	height: 5px;
+	padding: 0;
+	border: none;
+	border-radius: 9999px;
+	background: color-mix(in srgb, var(--mut) 40%, transparent);
+	cursor: pointer;
+	transition: background-color 0.15s, transform 0.15s;
+}
+.deck-segment:hover {
+	transform: scaleY(1.6);
+}
+.deck-segment-correct { background: #34d399; }
+.deck-segment-partial,
+.deck-segment-incorrect { background: #d97706; }
+.dark .deck-segment-partial,
+.dark .deck-segment-incorrect { background: #fbbf24; }
+.deck-segment-open,
+.deck-segment-pending { background: var(--mut); }
+.deck-segment-current {
+	outline: 2px solid var(--strong);
+	outline-offset: 2px;
+}
+.deck-controls {
+	display: flex;
+	align-items: center;
+	gap: 0.25rem;
+}
+.deck-arrow:disabled {
+	opacity: 0.3;
+	cursor: default;
+}
+.deck-count {
+	min-width: 3.5rem;
+	text-align: center;
+	font-family: var(--font-mono);
+	font-size: 12px;
+	color: var(--mut);
+	font-variant-numeric: tabular-nums;
+}
+.deck-action {
+	margin-left: auto;
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	min-width: 0;
+}
+.deck-continue {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.375rem;
+	padding: 0.5rem 1rem;
+	border: 1px solid var(--strong);
+	border-radius: 9999px;
+	background: var(--strong);
+	color: var(--background);
+	font-size: 14px;
+	font-weight: 500;
+	cursor: pointer;
+	transition: opacity 0.15s;
+}
+.deck-continue:hover:not(:disabled) {
+	opacity: 0.85;
+}
+.deck-continue:disabled {
+	opacity: 0.35;
+	cursor: default;
+}
+/* Skip and Next are secondary: the check (or the slides ahead) come first. */
+.deck-skip,
+.deck-next {
+	background: transparent;
+	color: var(--strong);
+	border-color: var(--line-strong);
+}
+.deck-preparing {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.5rem;
+	font-size: 13px;
+	color: var(--mut);
+}
+.deck-error {
+	font-size: 12.5px;
+	color: #d97706;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.dark .deck-error {
+	color: #fbbf24;
+}

@@ -21,6 +21,7 @@ function nb(cells: Cell[]): Notebook {
 		id: newId("nb_"),
 		title: "Test",
 		teachingMode: "standard",
+		format: "notebook",
 		createdAt: now,
 		updatedAt: now,
 		version: 1,

@@ -17,6 +17,7 @@ import type { OutlineItem } from "../outline.ts";
 import { contentModel } from "./content.ts";
 import { promptModel } from "./prompt.ts";
 import { questionModel } from "./question.ts";
+import { slideModel } from "./slide.ts";
 import { tensorModel } from "./tensor.ts";
 
 export type CellKind = Cell["kind"];
@@ -45,6 +46,7 @@ export const cellModels: { [K in CellKind]: CellModel<CellOf<K>> } = {
 	content: contentModel,
 	question: questionModel,
 	tensor: tensorModel,
+	slide: slideModel,
 };
 
 /** The model for `cell`'s kind (TS can't correlate the indexed lookup itself). */

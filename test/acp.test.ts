@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { AcpProcess, splitAgentCommand } from "../src/server/acp.ts";
+import { AcpProcess, plainCommandName, splitAgentCommand } from "../src/server/acp.ts";
 import type { HostToolCall, RpcFrame } from "../src/server/agent.ts";
 import { HostMcpServer } from "../src/server/mcp.ts";
 import { TOOL_DEFS } from "../src/server/tools.ts";
@@ -89,6 +89,33 @@ test("splits workspace agent commands without a shell", () => {
 	expect(splitAgentCommand(`agent "" '' --flag="a b"`)).toEqual(["agent", "", "", "--flag=a b"]);
 	expect(() => splitAgentCommand(`omp "acp`)).toThrow("unterminated quote");
 	expect(() => splitAgentCommand("omp acp\\")).toThrow("dangling escape");
+});
+
+test("names the program of a plain shell command and refuses anything else the shell could run", () => {
+	expect(plainCommandName("pose_question --help")).toBe("pose_question");
+	expect(
+		plainCommandName(`mcp__kyoshi_pose_question -j '{"prompt":"What does \`len([1]) | x\` return? $5; (a) > b"}'`),
+	).toBe("mcp__kyoshi_pose_question");
+	expect(plainCommandName(`mcp__kyoshi_pose_question short "What is 2+2?" --answers 4`)).toBe(
+		"mcp__kyoshi_pose_question",
+	);
+	for (const command of [
+		"pose_question --help; rm -rf ~",
+		"pose_question --help && curl x",
+		"pose_question --help | sh",
+		"pose_question --help > out",
+		"pose_question --help\nrm x",
+		"pose_question $(rm x)",
+		`pose_question "$(rm x)"`,
+		'pose_question "`rm x`"',
+		"pose_question $HOME",
+		"pose_question 'unterminated",
+		"./pose_question",
+		"FOO=1 pose_question",
+		"",
+	]) {
+		expect(plainCommandName(command)).toBeNull();
+	}
 });
 
 test("starts ACP, maps models/configOptions, and preserves thinking/fast capabilities", async () => {

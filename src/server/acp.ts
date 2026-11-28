@@ -15,7 +15,7 @@ import {
 	RequestError,
 } from "@agentclientprotocol/sdk";
 import type * as acp from "@agentclientprotocol/sdk";
-import type { AgentCommand, TeachingMode } from "../shared/types.ts";
+import type { AgentCommand, NotebookFormat, TeachingMode } from "../shared/types.ts";
 import type {
 	HostToolCall,
 	HostToolResult,
@@ -52,6 +52,8 @@ type StoredSession = {
 	sessionId: string;
 	command: string;
 	teachingMode: TeachingMode;
+	/** Absent in records written before decks: a notebook session. */
+	format?: NotebookFormat;
 	agent?: string;
 	updatedAt: string;
 };
@@ -117,6 +119,46 @@ export function splitAgentCommand(command: string): string[] {
 	if (quote) throw new Error("agent command has an unterminated quote");
 	if (tokenStarted) argv.push(current);
 	return argv;
+}
+
+/** The program a shell command line runs when the line is one plain command: no operators,
+ * redirections, substitutions, or expansions outside single quotes, and a bare program name.
+ * Agents that mount MCP tools as shell commands ask permission for these lines. */
+export function plainCommandName(command: string): string | null {
+	let quote: "'" | '"' | null = null;
+	let escaped = false;
+	for (const char of command) {
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (quote === "'") {
+			if (char === "'") quote = null;
+			continue;
+		}
+		if (char === "\\") {
+			escaped = true;
+			continue;
+		}
+		if (char === "$" || char === "`") return null;
+		if (quote === '"') {
+			if (char === '"') quote = null;
+			continue;
+		}
+		if (char === "'" || char === '"') {
+			quote = char;
+			continue;
+		}
+		if (";&|<>()\n\r".includes(char)) return null;
+	}
+	let argv: string[];
+	try {
+		argv = splitAgentCommand(command);
+	} catch {
+		return null;
+	}
+	const name = argv[0];
+	return name && /^[\w-]+$/.test(name) ? name : null;
 }
 
 /** MCP request deadline for agents that read one from the environment: covers one MCQ verification (120 s) plus a queued call. */
@@ -216,6 +258,8 @@ export class AcpProcess {
 			sessionDir: string;
 			command: string;
 			teachingMode: TeachingMode;
+			/** A deck appends `prompts/deck.md` to the teaching prompt; default notebook. */
+			format?: NotebookFormat;
 			hostTools: RpcHostToolDefinition[];
 			onFrame?: (frame: RpcFrame) => void;
 			getContext?: () => string;
@@ -321,6 +365,7 @@ export class AcpProcess {
 			stored &&
 			stored.command === this.options.command &&
 			stored.teachingMode === this.options.teachingMode &&
+			(stored.format ?? "notebook") === (this.options.format ?? "notebook") &&
 			this.capabilities.loadSession === true
 		) {
 			try {
@@ -371,6 +416,7 @@ export class AcpProcess {
 			sessionId: created.sessionId,
 			command: this.options.command,
 			teachingMode: this.options.teachingMode,
+			...(this.options.format === "deck" ? { format: "deck" as const } : {}),
 			...(this.agentInfo ? { agent: this.agentInfo.name } : {}),
 			updatedAt: new Date().toISOString(),
 		});
@@ -552,12 +598,18 @@ export class AcpProcess {
 		if (!(await fileHandle.exists())) {
 			throw new Error(`Kyoshi's teaching prompt is missing at ${promptPath}.`);
 		}
-		const base = await fileHandle.text();
+		let base = await fileHandle.text();
+		if (this.options.format === "deck") {
+			const deckPath = fileURLToPath(new URL("../../prompts/deck.md", import.meta.url));
+			const deckFile = Bun.file(deckPath);
+			if (!(await deckFile.exists())) throw new Error(`Kyoshi's deck prompt is missing at ${deckPath}.`);
+			base = `${base.trimEnd()}\n\n${await deckFile.text()}`;
+		}
 		this.teachingPromptText = `${base}
 
 # Using Kyoshi's notebook tools over ACP
 
-Your notebook tools (\`pose_question\`, \`grade_response\`, \`show_tensor_diagram\`, \`revise_cell\`) are served by an MCP server named \`kyoshi\`. Depending on the agent, they may appear as \`pose_question\`, \`kyoshi_pose_question\`, \`kyoshi__pose_question\`, or another MCP-prefixed form; call the tool whose unprefixed name matches.`;
+Your notebook tools (\`pose_question\`, \`grade_response\`, \`show_tensor_diagram\`, \`revise_cell\`) are served by an MCP server named \`kyoshi\`. Depending on the agent, they may appear as \`pose_question\`, \`kyoshi_pose_question\`, \`kyoshi__pose_question\`, \`mcp__kyoshi_pose_question\`, or another MCP-prefixed form, either as tools or as shell commands; use the exact name your tool list or command catalog shows for the tool whose unprefixed name matches. Do not guess a bare name. A rejected or failed call does not mean the tools are unavailable: look up the listed name and call it again.`;
 		return this.teachingPromptText;
 	}
 
@@ -944,11 +996,15 @@ Your notebook tools (\`pose_question\`, \`grade_response\`, \`show_tensor_diagra
 		params: acp.RequestPermissionRequest,
 	): acp.RequestPermissionResponse {
 		const rawName = params.toolCall.name ?? params.toolCall.title ?? "";
-		const toolName = this.normalizeToolName(rawName);
-		const notebookTool = this.options.hostTools.some(
-			(tool) => tool.name === toolName || tool.label.toLowerCase() === rawName.toLowerCase(),
-		);
 		const kind = params.toolCall.kind ?? "other";
+		const rawInput = params.toolCall.rawInput as { command?: unknown } | null | undefined;
+		// A notebook tool mounted as a shell command arrives as an `execute` request for that line.
+		const commandName =
+			kind === "execute" && typeof rawInput?.command === "string" ? plainCommandName(rawInput.command) : null;
+		const toolName = this.normalizeToolName(commandName ?? rawName);
+		const notebookTool = this.options.hostTools.some(
+			(tool) => tool.name === toolName || (!commandName && tool.label.toLowerCase() === rawName.toLowerCase()),
+		);
 		const readOnly = notebookTool || kind === "read" || kind === "search" || kind === "fetch" || kind === "think";
 		const preferred = readOnly ? "allow_once" : "reject_once";
 		const option =
@@ -1027,12 +1083,14 @@ Your notebook tools (\`pose_question\`, \`grade_response\`, \`show_tensor_diagra
 			}
 			const updatedAt = "updatedAt" in parsed && typeof parsed.updatedAt === "string" ? parsed.updatedAt : "";
 			const agent = "agent" in parsed && typeof parsed.agent === "string" ? parsed.agent : undefined;
+			const format = "format" in parsed && parsed.format === "deck" ? "deck" : undefined;
 			return {
 				version: 1,
 				sessionId,
 				command,
 				teachingMode,
 				updatedAt,
+				...(format ? { format } : {}),
 				...(agent ? { agent } : {}),
 			};
 		} catch (error) {

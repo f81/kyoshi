@@ -3,6 +3,7 @@
 import type { ContentCell } from "./cells/content.ts";
 import type { PromptCell } from "./cells/prompt.ts";
 import type { QuestionCell } from "./cells/question.ts";
+import type { SlideCell } from "./cells/slide.ts";
 import type { TensorCell } from "./cells/tensor.ts";
 
 /** "c_" + Date.now().toString(36) + "_" + 6 random hex; notebook ids use "nb_" + same. */
@@ -10,10 +11,14 @@ export type CellId = string;
 
 export type TeachingMode = "standard" | "adhd";
 
+/** A notebook scrolls through every cell; a deck shows one slide at a time. Fixed at creation. */
+export type NotebookFormat = "notebook" | "deck";
+
 export interface NotebookMeta {
 	id: string;
 	title: string;
 	teachingMode: TeachingMode;
+	format: NotebookFormat;
 	createdAt: string;
 	updatedAt: string;
 }
@@ -76,7 +81,8 @@ export interface AgentDefaults {
 
 export interface Turn {
 	id: string;
-	kind: "prompt" | "answers";
+	/** `continue`: the learner pressed Continue/Skip on a deck's last slide (no prompt cell). */
+	kind: "prompt" | "answers" | "continue";
 	parentId?: CellId;
 	/** An Ask revision updates this existing cell instead of creating a thread.
 	 * `previous` is the revisable source it replaced, kept so the web app can mark what changed. */
@@ -103,7 +109,7 @@ export interface CellBase {
 }
 
 /** Every cell kind; each is defined in `src/shared/cells/<kind>.ts`. */
-export type Cell = PromptCell | ContentCell | QuestionCell | TensorCell;
+export type Cell = PromptCell | ContentCell | QuestionCell | TensorCell | SlideCell;
 
 export type ServerEvent =
 	| { type: "snapshot"; notebook: Notebook }

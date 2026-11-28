@@ -5,8 +5,8 @@
  * footer with the course-files browser and the theme toggle. The chosen tab
  * persists locally. Becomes a drawer below 1024px. */
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { FolderOpen, Moon, NotebookText, Plus, Sun, TableOfContents, type LucideIcon } from "lucide-react";
-import type { NotebookMeta } from "@shared/types";
+import { FolderOpen, GalleryHorizontal, Moon, NotebookText, Plus, Sun, TableOfContents, type LucideIcon } from "lucide-react";
+import type { NotebookFormat, NotebookMeta } from "@shared/types";
 import type { OutlineItem } from "@shared/outline";
 import { sourceMentions } from "../source-mentions";
 import { MentionText } from "./SourceMentions";
@@ -58,7 +58,7 @@ export function LeftRail({
 	outline: OutlineItem[];
 	activeAnchor: string | null;
 	onNavigate: (item: OutlineItem) => void;
-	onNew: () => void;
+	onNew: (format: NotebookFormat) => void;
 	onRename: (id: string, title: string) => void;
 	onBrowseSources: () => void;
 	onClose?: () => void;
@@ -151,9 +151,14 @@ export function LeftRail({
 				{tab === "notebooks" ? (
 					<div className="rail-section">
 						<div className="rail-label">Notebooks</div>
-						<button type="button" className="rail-new" onClick={onNew}>
-							<Plus size={15} /> New notebook
-						</button>
+						<div className="rail-new-row">
+							<button type="button" className="rail-new" onClick={() => onNew("notebook")}>
+								<Plus size={15} /> New notebook
+							</button>
+							<button type="button" className="rail-new" title="One slide at a time, written as you go" onClick={() => onNew("deck")}>
+								<GalleryHorizontal size={15} /> New deck
+							</button>
+						</div>
 						<ul className="rail-list">
 							{sorted.map((nb) => {
 								const startRename = () => {
@@ -188,6 +193,7 @@ export function LeftRail({
 											>
 												{/* A title can quote the first prompt; references show as inert chips
 												    so clicking anywhere on the row opens the notebook. */}
+												{nb.format === "deck" && <GalleryHorizontal size={13} className="rail-item-deck" aria-label="Deck" />}
 												<MentionText inert>{nb.title}</MentionText>
 											</button>
 										)}

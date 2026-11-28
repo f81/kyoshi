@@ -20,7 +20,7 @@ src/server/              Bun HTTP server (runs only under Bun)
   agent-registry.ts      AgentRegistry: agents.json listing + the command each runs here (never installs)
   agent.ts               normalized transport-independent events and host-tool types
   mcp.ts, mcp-bridge.ts   protected loopback tool handler + ACP-launched stdio MCP bridge
-  tools.ts               host tools the agent can call (pose_question, grade_response)
+  tools.ts               host tools the agent can call (pose_question, grade_response, show_slide in decks)
   store.ts               NotebookStore: .kyoshi/notebooks/<id>.json + Markdown export <id>.md
   sources.ts             workspace file listing / raw / assets for the preview pane
   workspace.ts           .kyoshi/ init, config.json, server.lock
@@ -29,6 +29,7 @@ src/shared/              browser-safe; imported by server AND web (alias @shared
   workspace-agent.ts     agent setting constants, AGENT_NOT_CONFIGURED, settings/registry payload types
   cells/                 one module per cell kind (type + CellModel) + registry
   outline.ts             left-rail outline (delegates per kind to cellModels)
+  deck.ts                decks: groupSlides, slideStatus, validateSlide
   grading/               gradeMcq, gradeShort, validateQuestion, mq.js (math answer grammar)
   math/                  $-delimiter reader/normalizer shared with the web renderer
 web/src/                 Vite + React 19 + Tailwind v4 app
@@ -38,10 +39,11 @@ web/src/                 Vite + React 19 + Tailwind v4 app
   actions.tsx            NotebookActions context: ask, askSelection, respond, setAnchor
   ask.ts                 AskAnchor, rootIdOf
   cells/                 cell chrome + one folder per kind (view + css) + registry.ts
+  deck/                  DeckView: one-slide-at-a-time stage for `format: "deck"` notebooks
   components/            Header, WorkspaceSettings, AgentControls, LeftRail, Composer, SourcePane, FileFinder…
   md/                    Markdown (Streamdown + KaTeX + shiki + mermaid), md-blocks, obsidian source renderer
   styles.css             design tokens, base, prose (.prose-k), shell, composer, panes
-prompts/                 teacher.md / teacher-adhd.md, sent with new ACP sessions' first prompt
+prompts/                 teacher.md / teacher-adhd.md, sent with new ACP sessions' first prompt; deck.md appended in decks
 test/                    bun suites + fixtures (fake ACP agent, historical normalized rpc-turn.jsonl)
 ```
 
@@ -91,6 +93,8 @@ After web changes: `bun run build:web` and reload the page — no server restart
 4. Update `KYOSHI_PLAN.md` when behavior/spec changes.
 
 ## Gotchas
+
+- Decks (`notebook.format === "deck"`, fixed at creation) reuse the notebook data model: a `slide` cell starts each slide and owns the cells after it. `TurnRunner.deckTurn` holds prose in prompt/Continue turns, enforces one `show_slide` per turn, and stages a composer question (`slideId`) until the agent revises the slide or shows a detour slide. Spec: `KYOSHI_PLAN.md` §5.1.
 
 - Heading anchors `${cellId}-h${i}` are assigned in `ContentView` after render and must match `contentModel.outline`; other kinds anchor at `cell-<id>`.
 - Threads are one level deep; outline and export only number top-level cells.

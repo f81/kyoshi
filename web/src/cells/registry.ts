@@ -11,6 +11,7 @@ import type { Cell } from "@shared/types";
 import { ContentView } from "./content/ContentView";
 import { PromptView } from "./prompt/PromptView";
 import { QuestionView } from "./question/QuestionView";
+import { SlideView } from "./slide/SlideView";
 import { TensorView } from "./tensor/TensorView";
 
 export interface CellViewProps<C extends Cell> {
@@ -26,6 +27,7 @@ export const cellViews: { [K in CellKind]: ComponentType<CellViewProps<CellOf<K>
 	content: ContentView,
 	question: QuestionView,
 	tensor: TensorView,
+	slide: SlideView,
 };
 
 /** The view for `cell`'s kind (TS can't correlate the indexed lookup itself). */

@@ -1,7 +1,7 @@
 /** Typed fetch helpers for the plan step 9 routes. All same-origin under
  * /api; non-2xx responses throw { status, error } parsed from { error }. */
 import type { QuestionAnswer } from "@shared/cells/question";
-import type { AgentModel, AgentModelRef, AgentStatus, Cell, Notebook, NotebookMeta } from "@shared/types";
+import type { AgentModel, AgentModelRef, AgentStatus, Cell, Notebook, NotebookFormat, NotebookMeta } from "@shared/types";
 import type { RegistryAgent, WorkspaceSettings } from "@shared/workspace-agent";
 
 export interface WorkspaceInfo {
@@ -63,8 +63,8 @@ export function listRegistryAgents(): Promise<{ agents: RegistryAgent[] }> {
 	return request("/api/agents");
 }
 
-export function createNotebook(): Promise<Notebook> {
-	return request<Notebook>("/api/notebooks", { method: "POST" });
+export function createNotebook(format: NotebookFormat = "notebook"): Promise<Notebook> {
+	return request<Notebook>("/api/notebooks", { method: "POST", body: JSON.stringify({ format }) });
 }
 
 export function getNotebook(id: string): Promise<Notebook> {
@@ -91,12 +91,17 @@ export interface PromptUpload {
 
 export function postPrompt(
 	id: string,
-	body: { text: string; parentId?: string; quote?: { cellId: string; text: string }; attachments?: PromptUpload[] },
+	body: { text: string; parentId?: string; quote?: { cellId: string; text: string }; attachments?: PromptUpload[]; slideId?: string },
 ): Promise<{ turnId: string }> {
 	return request<{ turnId: string }>(`/api/notebooks/${id}/prompt`, {
 		method: "POST",
 		body: JSON.stringify(body),
 	});
+}
+
+/** Continue (or Skip) on a deck's last slide: the teacher shows the next one. */
+export function continueDeck(id: string, slideId: string): Promise<{ turnId: string }> {
+	return request<{ turnId: string }>(`/api/notebooks/${id}/continue`, { method: "POST", body: JSON.stringify({ slideId }) });
 }
 
 export function postAbort(id: string): Promise<void> {

@@ -4,7 +4,7 @@ import type { Cell, Notebook } from "./types.ts";
 export interface OutlineItem {
 	cellId: string;
 	level: 1 | 2 | 3;
-	kind: "prompt" | "heading" | "question" | "figure";
+	kind: "prompt" | "heading" | "question" | "figure" | "slide";
 	text: string;
 	anchor: string;
 	threadCount?: number;

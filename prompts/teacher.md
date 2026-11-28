@@ -187,6 +187,7 @@ Everything you write — prose, questions, options, explanations — renders as 
 - Callouts: `> [!definition] Name`, `> [!theorem] Name`, `> [!lemma]`, `> [!proof]`, `> [!example] Worked example`, `> [!intuition]`, `> [!tip]`, `> [!warning]`, `> [!mistake] Common mistake`, `> [!summary]`, `> [!important]`. Bodies are markdown (prefix every line with `> `, display math included). Use them for load-bearing pieces — a definition the chain hinges on, the theorem, the worked example — not for every paragraph. Callouts cannot be folded.
 - Diagrams: ```` ```mermaid ```` blocks render as real diagrams — reach for one whenever structure, flow, or relationships are the point. Node labels with spaces or symbols use the quoted bracket form (`B["u = x^3"]`). Math inside a label goes in `$$…$$` (mermaid's delimiter; it renders inline): `B["OLS: $$b = (X^\top X)^{-1}X^\top y$$"]`. Bare `^{-1}` outside delimiters shows as raw text.
 - Tensor shapes: for model architectures and tensor programs (attention, MLP blocks, einsum/reshape/broadcast steps), call `show_tensor_diagram` instead of mermaid: each axis is drawn as a coloured tube flowing left to right, so he sees which axes every operation keeps, adds, or contracts. Introduce it in prose first; refer to axes by the labels you gave them.
+- Slides: `show_slide` exists only in decks (one-slide-at-a-time notebooks). A deck's own instructions, appended below when it applies, say how to use it; in an ordinary notebook, write cells as described here.
 
 ## Question fields
 

@@ -2,12 +2,13 @@ import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs
 import path from "node:path";
 import { modelOf } from "../shared/cells/index.ts";
 import { repairQuestionCell, upgradeLegacyParts } from "../shared/cells/question.ts";
-import type { Cell, Notebook, NotebookMeta } from "../shared/types.ts";
+import type { Cell, Notebook, NotebookFormat, NotebookMeta } from "../shared/types.ts";
 import { newId } from "../shared/types.ts";
 
 /** Legacy notebooks acquire the same default at every loading boundary. */
 export function normalizeNotebook(nb: Notebook): Notebook {
 	nb.teachingMode ??= "standard";
+	nb.format ??= "notebook";
 	for (const cell of nb.cells) {
 		if (cell.kind !== "question") continue;
 		upgradeLegacyParts(cell);
@@ -72,6 +73,7 @@ export class NotebookStore {
 					id: nb.id,
 					title: nb.title,
 					teachingMode: nb.teachingMode,
+					format: nb.format,
 					createdAt: nb.createdAt,
 					updatedAt: nb.updatedAt,
 				});
@@ -82,12 +84,13 @@ export class NotebookStore {
 		return metas.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 	}
 
-	async createNotebook(): Promise<Notebook> {
+	async createNotebook(format: NotebookFormat = "notebook"): Promise<Notebook> {
 		const now = new Date().toISOString();
 		const nb: Notebook = {
 			id: newId("nb_"),
 			title: "Untitled notebook",
 			teachingMode: "standard",
+			format,
 			createdAt: now,
 			updatedAt: now,
 			version: 1,

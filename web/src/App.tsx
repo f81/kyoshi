@@ -4,7 +4,7 @@
  * file preview pane. Selection inside a cell offers "Ask about this". */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { QuestionAnswer } from "@shared/cells/question";
-import type { Cell, CellId, Turn } from "@shared/types";
+import type { Cell, CellId, NotebookFormat, Turn } from "@shared/types";
 import { extractOutline } from "@shared/outline";
 import { createNotebook, getWorkspaceSettings, listSources, listWorkspace, patchNotebook, postResponse, type WorkspaceInfo } from "./api";
 import { useNotebook } from "./useNotebook";
@@ -24,6 +24,7 @@ import { ActivityLine } from "./cells/ActivityLine";
 import { Thread } from "./cells/Thread";
 import { CellRevisionContext, type RevisionSubmission } from "./cells/CellRevision";
 import { SearchPalette } from "./components/SearchPalette";
+import { DeckView, slideOfCell, useDeckPosition } from "./deck/DeckView";
 
 // Theme before first paint of the app tree.
 if (localStorage.getItem("theme") === "dark") {
@@ -179,6 +180,8 @@ export function App() {
 		return () => window.removeEventListener("hashchange", onHash);
 	}, []);
 
+	const deck = notebook?.format === "deck";
+	const deckPosition = useDeckPosition(notebook);
 	const cells = notebook?.cells ?? [];
 	const byId = useMemo(() => new Map(cells.map((c) => [c.id, c])), [cells]);
 	const outline = useMemo(
@@ -252,8 +255,8 @@ export function App() {
 	const lastCellId = cells.at(-1)?.id;
 	useEffect(() => {
 		const pane = notebookRef.current;
-		if (pane && nearBottom.current) pane.scrollTo({ top: pane.scrollHeight });
-	}, [lastCellId]);
+		if (pane && nearBottom.current && !deck) pane.scrollTo({ top: pane.scrollHeight });
+	}, [lastCellId, deck]);
 
 	// Floating "Ask about this" on text selection inside a cell.
 	useEffect(() => {
@@ -310,6 +313,16 @@ export function App() {
 	}, [outline, cells]);
 
 	const navigateTo = (anchorId: string) => {
+		if (deck) {
+			// Only the viewed slide is rendered: select the slide holding the anchor first.
+			const cellId = anchorId.startsWith("cell-") ? anchorId.slice("cell-".length) : anchorId.replace(/-h\d+$/, "");
+			const slide = slideOfCell(deckPosition.slides, cellId);
+			if (slide && slide.slide.id !== deckPosition.current?.slide.id) {
+				deckPosition.go(slide.slide.id);
+				window.setTimeout(() => navigateTo(anchorId), 60);
+				return;
+			}
+		}
 		const el = document.getElementById(anchorId);
 		if (!el) return;
 		el.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -341,8 +354,8 @@ export function App() {
 		[byId, id, upsertCell, modeSaving],
 	);
 
-	const createNew = () => {
-		createNotebook()
+	const createNew = (format: NotebookFormat = "notebook") => {
+		createNotebook(format)
 			.then((nb) => {
 				location.hash = `#/nb/${nb.id}`;
 				setRailOpen(false);
@@ -375,6 +388,7 @@ export function App() {
 			onAgent={setAgent}
 			onRevisionSubmission={setRevisionSubmission}
 			onNeedAgent={() => setSettingsOpen(true)}
+			slideId={deck ? deckPosition.current?.slide.id : undefined}
 		/>
 	);
 
@@ -437,7 +451,17 @@ export function App() {
 									{composer}
 								</EmptyState>
 							) : (
-								<>
+								deck ? (
+									<>
+										<DeckView
+											notebook={notebook}
+											position={deckPosition}
+											firstAssistantOfTurn={firstAssistantOfTurn}
+											onNeedAgent={() => setSettingsOpen(true)}
+											composer={composer}
+										/>
+									</>
+								) : <>
 									<div className="cells">
 										{topLevel.map((cell, i) => {
 											const turn = notebook.turns[cell.turnId];
