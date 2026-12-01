@@ -56,11 +56,28 @@ export function matchingCommands(commands: AgentCommand[], query: string): Agent
 	return [...prefix, ...inner];
 }
 
+export interface MentionTarget {
+	path: string;
+	folder: boolean;
+}
+
+/** Every listed file plus each folder holding one (bare path, no trailing slash). */
+export function mentionTargets(files: SourceFile[]): MentionTarget[] {
+	const targets: MentionTarget[] = [];
+	const folders = new Set<string>();
+	for (const { path } of files) {
+		targets.push({ path, folder: false });
+		for (let cut = path.indexOf("/"); cut !== -1; cut = path.indexOf("/", cut + 1)) folders.add(path.slice(0, cut));
+	}
+	for (const path of folders) targets.push({ path, folder: true });
+	return targets;
+}
+
 /** Filename matches precede directory matches; subsequences support abbreviated paths. */
-export function matchingFiles(files: SourceFile[], query: string): SourceFile[] {
+export function matchingFiles<T extends { path: string }>(files: T[], query: string): T[] {
 	const search = query.trim().toLowerCase();
 	const words = search.split(/\s+/);
-	const ranked: { file: SourceFile; rank: number }[] = [];
+	const ranked: { file: T; rank: number }[] = [];
 	for (const file of files) {
 		const path = file.path.toLowerCase();
 		const name = path.slice(path.lastIndexOf("/") + 1);

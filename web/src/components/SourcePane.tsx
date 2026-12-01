@@ -18,6 +18,8 @@ export type SourcePaneTab = "file" | "sources";
 export interface SourcePaneState {
 	source: OpenSource | null;
 	tab: SourcePaneTab;
+	/** Folder to browse, from opening a folder reference; a fresh object per request. */
+	folder?: { path: string };
 }
 
 /** One origin serves whichever workspace `kyoshi serve` runs on that port, and
@@ -169,6 +171,11 @@ export function SourcePane({
 		const path = source?.path;
 		if (path) setFinder((f) => revealInFinder(f, path));
 	}, [source]);
+
+	useEffect(() => {
+		const path = state.folder?.path;
+		if (path !== undefined) setFinder((f) => ({ ...f, dir: path, query: "", active: null }));
+	}, [state.folder]);
 
 	useEffect(() => {
 		let alive = true;

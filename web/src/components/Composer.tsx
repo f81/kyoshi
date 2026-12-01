@@ -242,7 +242,7 @@ export function Composer({
 						ref={inputRef}
 						{...mentions.inputProps}
 						className="composer-input"
-						placeholder={anchor?.quote ? "What should be clearer here?" : anchor ? "Ask a follow-up…" : slideId ? "Ask about this slide, or anything else…" : docked ? "Ask a follow-up, or request a new lesson…" : "Ask for a lesson or practice… Type @ to mention a file"}
+						placeholder={anchor?.quote ? "What should be clearer here?" : anchor ? "Ask a follow-up…" : slideId ? "Ask about this slide, or anything else…" : docked ? "Ask a follow-up, or request a new lesson…" : "Ask for a lesson or practice… Type @ to mention a file or folder"}
 						value={text}
 						onChange={(next) => {
 							setText(next);
@@ -277,7 +277,7 @@ export function Composer({
 				/>
 			</div>
 			<div className="composer-hint">
-				<kbd>@</kbd> to mention a file · paste or drop files to attach · {commands.length > 0 && <><kbd>/</kbd> for agent commands · </>}<kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · {anchor?.quote ? "revises this cell without adding a thread" : "select text in any cell to clarify it in place"}
+				<kbd>@</kbd> to mention a file or folder · paste or drop files to attach · {commands.length > 0 && <><kbd>/</kbd> for agent commands · </>}<kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · {anchor?.quote ? "revises this cell without adding a thread" : "select text in any cell to clarify it in place"}
 			</div>
 		</div>
 	);

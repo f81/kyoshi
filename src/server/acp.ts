@@ -123,11 +123,14 @@ export function splitAgentCommand(command: string): string[] {
 
 /** The program a shell command line runs when the line is one plain command: no operators,
  * redirections, substitutions, or expansions outside single quotes, and a bare program name.
+ * Quoted arguments may span lines. The command may end in one quoted heredoc (`<<'EOF'`),
+ * whose body the shell passes on stdin unexpanded; nothing may follow its terminator line.
  * Agents that mount MCP tools as shell commands ask permission for these lines. */
 export function plainCommandName(command: string): string | null {
 	let quote: "'" | '"' | null = null;
 	let escaped = false;
-	for (const char of command) {
+	for (let i = 0; i < command.length; i++) {
+		const char = command[i] as string;
 		if (escaped) {
 			escaped = false;
 			continue;
@@ -149,8 +152,19 @@ export function plainCommandName(command: string): string | null {
 			quote = char;
 			continue;
 		}
-		if (";&|<>()\n\r".includes(char)) return null;
+		if (char === "<") {
+			const heredoc = /^<<[ \t]*(?:'([^'\n]+)'|"([^"$`\\\n]+)")[ \t]*\n/.exec(command.slice(i));
+			const tag = heredoc?.[1] ?? heredoc?.[2];
+			if (!heredoc || !tag) return null;
+			// The first line equal to the tag ends the heredoc; anything after it would run as a command.
+			const body = command.slice(i + heredoc[0].length).replace(/\n$/, "").split("\n");
+			if (body.indexOf(tag) !== body.length - 1) return null;
+			command = command.slice(0, i);
+			break;
+		}
+		if (";&|>()\n\r".includes(char)) return null;
 	}
+	if (quote) return null;
 	let argv: string[];
 	try {
 		argv = splitAgentCommand(command);
@@ -609,7 +623,9 @@ export class AcpProcess {
 
 # Using Kyoshi's notebook tools over ACP
 
-Your notebook tools (\`pose_question\`, \`grade_response\`, \`show_tensor_diagram\`, \`revise_cell\`) are served by an MCP server named \`kyoshi\`. Depending on the agent, they may appear as \`pose_question\`, \`kyoshi_pose_question\`, \`kyoshi__pose_question\`, \`mcp__kyoshi_pose_question\`, or another MCP-prefixed form, either as tools or as shell commands; use the exact name your tool list or command catalog shows for the tool whose unprefixed name matches. Do not guess a bare name. A rejected or failed call does not mean the tools are unavailable: look up the listed name and call it again.`;
+Your notebook tools (\`pose_question\`, \`grade_response\`, \`show_tensor_diagram\`, \`revise_cell\`) are served by an MCP server named \`kyoshi\`. Depending on the agent, they may appear as \`pose_question\`, \`kyoshi_pose_question\`, \`kyoshi__pose_question\`, \`mcp__kyoshi_pose_question\`, or another MCP-prefixed form, either as tools or as shell commands; use the exact name your tool list or command catalog shows for the tool whose unprefixed name matches. Do not guess a bare name. A rejected or failed call does not mean the tools are unavailable: look up the listed name and call it again.
+
+If the tools are shell commands, Kyoshi approves a shell call only when it is a single invocation of one notebook tool. Pass the JSON arguments on stdin through a quoted heredoc in that same call (\`<tool name> - <<'EOF'\`, the JSON, then \`EOF\` as the last line), or inline with \`-j '…'\`. Do not write the JSON to a temporary file, chain commands, pipe, or redirect: Kyoshi rejects every other shell command line, including lookups such as \`which\`, \`type\`, or \`command -v\`. Do not probe for the tools: read the exact name from your command catalog, and if a name fails with "command not found", use the MCP-prefixed name listed there.`;
 		return this.teachingPromptText;
 	}
 

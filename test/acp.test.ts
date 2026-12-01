@@ -99,6 +99,16 @@ test("names the program of a plain shell command and refuses anything else the s
 	expect(plainCommandName(`mcp__kyoshi_pose_question short "What is 2+2?" --answers 4`)).toBe(
 		"mcp__kyoshi_pose_question",
 	);
+	expect(plainCommandName(`mcp__kyoshi_pose_question - <<'EOF'\n{"prompt": "$(rm x); \`id\` | sh"}\nEOF`)).toBe(
+		"mcp__kyoshi_pose_question",
+	);
+	expect(plainCommandName(`pose_question parts - << "JSON"\n{}\nJSON\n`)).toBe("pose_question");
+	expect(
+		plainCommandName(
+			"mcp__kyoshi_pose_question mcq 'Which line runs it?\n\n```python\neven.collect()\n```' --options '{\"text\":\"$(id); x | y\"}' --explanation \"Two\nlines\"",
+		),
+	).toBe("mcp__kyoshi_pose_question");
+	expect(plainCommandName("pose_question mcq 'a\nb' - <<'EOF'\n{}\nEOF")).toBe("pose_question");
 	for (const command of [
 		"pose_question --help; rm -rf ~",
 		"pose_question --help && curl x",
@@ -113,6 +123,18 @@ test("names the program of a plain shell command and refuses anything else the s
 		"./pose_question",
 		"FOO=1 pose_question",
 		"",
+		"pose_question - <<EOF\n$(rm x)\nEOF",
+		"pose_question - <<'EOF'\n{}\nEOF\nrm x",
+		"pose_question - <<'EOF'\nEOF\nrm x\nEOF",
+		"pose_question - <<'EOF'\n{}",
+		"pose_question - <<<'EOF'\n{}\nEOF",
+		"cat > /tmp/q.json <<'EOF'\n{}\nEOF",
+		"pose_question - > out <<'EOF'\n{}\nEOF",
+		"pose_question '- <<'EOF'\n{}\nEOF",
+		"pose_question 'a\nb'\nrm x",
+		"pose_question \"a\n$(rm x)\"",
+		"pose_question - < input.json",
+		"pose_question - <<'EOF' extra\n{}\nEOF",
 	]) {
 		expect(plainCommandName(command)).toBeNull();
 	}

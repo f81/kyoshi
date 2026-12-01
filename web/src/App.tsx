@@ -9,6 +9,7 @@ import { extractOutline } from "@shared/outline";
 import { createNotebook, getWorkspaceSettings, listSources, listWorkspace, patchNotebook, postResponse, type WorkspaceInfo } from "./api";
 import { useNotebook } from "./useNotebook";
 import { SourceOpenContext } from "./source-context";
+import { isFolderPath } from "./source-mentions";
 import { NotebookActionsContext } from "./actions";
 import { AskAnchor, rootIdOf } from "./ask";
 import { Header } from "./components/Header";
@@ -81,6 +82,13 @@ export function App() {
 	useEffect(() => {
 		try { localStorage.setItem("kyoshi.navigation-collapsed", railCollapsed ? "1" : "0"); } catch { /* Storage may be disabled. */ }
 	}, [railCollapsed]);
+	// Privacy: the notebook title can be hidden from the header on this browser.
+	const [showTitle, setShowTitle] = useState(() => {
+		try { return localStorage.getItem("kyoshi.hide-title") !== "1"; } catch { return true; }
+	});
+	useEffect(() => {
+		try { localStorage.setItem("kyoshi.hide-title", showTitle ? "0" : "1"); } catch { /* Storage may be disabled. */ }
+	}, [showTitle]);
 	const [searchOpen, setSearchOpen] = useState(false);
 	useEffect(() => {
 		const onKey = (event: KeyboardEvent) => {
@@ -104,7 +112,9 @@ export function App() {
 	const { notebook, upsertCell, setTeachingMode, modeSaving, modeError, agent, agentError, setAgent, refreshAgent } = useNotebook(id);
 
 	const openSource = useCallback((path: string, fragment?: string) => {
-		setSourcePane({ source: { path, fragment }, tab: "file" });
+		// A folder reference browses that folder, keeping any open file's tab.
+		if (isFolderPath(path)) setSourcePane((pane) => ({ source: pane?.source ?? null, tab: "sources", folder: { path: path.slice(0, -1) } }));
+		else setSourcePane({ source: { path, fragment }, tab: "file" });
 	}, []);
 	const browseSources = useCallback(() => {
 		setSourcePane({ source: null, tab: "sources" });
@@ -421,7 +431,7 @@ export function App() {
 						setSelectionPopup(null);
 					}}>
 						<Header
-							title={notebook?.title ?? null}
+							title={showTitle ? (notebook?.title ?? null) : null}
 							onRename={(title) => notebook && rename(notebook.id, title)}
 							onToggleRail={toggleRail}
 							running={running}
@@ -516,6 +526,8 @@ export function App() {
 						<WorkspaceSettings
 							onClose={() => setSettingsOpen(false)}
 							onSaved={() => void refreshAgent()}
+							showTitle={showTitle}
+							onShowTitle={setShowTitle}
 						/>
 					)}
 					{searchOpen && (

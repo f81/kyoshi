@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { fileMentionAt, insertFileMention, matchingFiles } from "../web/src/file-mentions.ts";
+import { fileMentionAt, insertFileMention, matchingFiles, mentionTargets } from "../web/src/file-mentions.ts";
 
 test("mentions only open at a standalone @ and a collapsed caret", () => {
 	for (const text of ["student@example.com", '@"notes/Week 1.pdf" ', "text without mention", "@notes\nnext line"]) {
@@ -34,4 +34,12 @@ test("search ranks filenames before directory matches and distinguishes duplicat
 	expect(matchingFiles(files, "slides algebra").map((f) => f.path)).toEqual(["slides/Linear Algebra.pdf"]);
 	expect(matchingFiles(files, "lnralg").map((f) => f.path)).toEqual(["slides/Linear Algebra.pdf"]);
 	expect(matchingFiles(files, "no-such-file")).toEqual([]);
+});
+
+test("folders holding listed files are mention targets and insert with a trailing slash", () => {
+	const files = ["lectures/week 1/notes.pdf", "lectures/week 1/slides.pdf", "syllabus.pdf"].map((path) => ({ path, size: 1, modified: 0 }));
+	const targets = mentionTargets(files);
+	expect(targets.filter((t) => t.folder).map((t) => t.path)).toEqual(["lectures", "lectures/week 1"]);
+	expect(matchingFiles(targets, "week").map((t) => t.path)).toEqual(["lectures/week 1", "lectures/week 1/notes.pdf", "lectures/week 1/slides.pdf"]);
+	expect(insertFileMention("Read @wee", fileMentionAt("Read @wee", 9)!, "lectures/week 1/").text).toBe('Read @"lectures/week 1/" ');
 });

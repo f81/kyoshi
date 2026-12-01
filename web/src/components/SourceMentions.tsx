@@ -1,5 +1,5 @@
 import { createContext, Fragment, useContext, type ReactNode } from "react";
-import { mentionName, sourceMentionHref, sourceMentions } from "../source-mentions";
+import { mentionChipClass, mentionName, sourceMentionHref, sourceMentions } from "../source-mentions";
 import { useSourceOpen } from "../source-context";
 import "./SourceMentions.css";
 
@@ -25,7 +25,7 @@ export function SourceMentionLink({ path, children }: { path: string; children?:
 	const openSource = useSourceOpen();
 	const chip = children === undefined || isReferenceLabel(children, path);
 	return <a
-		className={chip ? "source-mention-link mention-chip" : "source-mention-link"}
+		className={chip ? `source-mention-link ${mentionChipClass(path)}` : "source-mention-link"}
 		href={sourceMentionHref(path)}
 		title={`Preview ${path}`}
 		onClick={(event) => {
@@ -51,7 +51,7 @@ export function MentionText({ children, inert = false }: { children: string; ine
 		const before = children.slice(offset, mention.start);
 		offset = mention.end;
 		return <Fragment key={mention.start}>{before}{inert
-			? <span className="mention-chip mention-chip-inert"><span className="mention-chip-name">{mentionName(mention.path)}</span></span>
+			? <span className={`${mentionChipClass(mention.path)} mention-chip-inert`}><span className="mention-chip-name">{mentionName(mention.path)}</span></span>
 			: <SourceMentionLink path={mention.path} />}</Fragment>;
 	})}{children.slice(offset)}</>;
 }

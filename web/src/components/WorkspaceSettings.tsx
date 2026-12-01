@@ -4,7 +4,8 @@
  * Reachable from the header even when the selected notebook's agent is
  * unavailable, and opened automatically while the workspace has no agent.
  * Saving applies without reloading the page; the caller refreshes the selected
- * notebook's agent status. */
+ * notebook's agent status. Also holds browser-local display preferences
+ * (hiding the notebook title from the header, for screens others can see). */
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { X } from "lucide-react";
 import {
@@ -33,7 +34,17 @@ function badge(agent: RegistryAgent, current: boolean): { text: string; tone: "c
 	return { text, tone: "off" };
 }
 
-export function WorkspaceSettings({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
+export function WorkspaceSettings({
+	onClose,
+	onSaved,
+	showTitle,
+	onShowTitle,
+}: {
+	onClose: () => void;
+	onSaved: () => void;
+	showTitle: boolean;
+	onShowTitle: (show: boolean) => void;
+}) {
 	const [settings, setSettings] = useState<WorkspaceSettingsData | null>(null);
 	const [draft, setDraft] = useState("");
 	const [attempt, setAttempt] = useState(0);
@@ -348,6 +359,27 @@ export function WorkspaceSettings({ onClose, onSaved }: { onClose: () => void; o
 						)}
 					</>
 				)}
+				<section className="settings-display" aria-labelledby="display-settings-label">
+					<span className="settings-label" id="display-settings-label">
+						Display
+					</span>
+					<button
+						type="button"
+						className="mode-switch settings-switch"
+						role="switch"
+						aria-checked={showTitle}
+						aria-describedby="show-title-help"
+						onClick={() => onShowTitle(!showTitle)}
+					>
+						<span>Show notebook title in header</span>
+						<span className="mode-switch-track" aria-hidden="true">
+							<span />
+						</span>
+					</button>
+					<p className="settings-note" id="show-title-help">
+						Turn off to keep the title off screen when others can see it. Saved in this browser only.
+					</p>
+				</section>
 			</div>
 		</div>
 	);

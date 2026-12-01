@@ -9,7 +9,7 @@
  * offsets are positions in the value, a chip spanning its whole source.
  * Undo/redo are owned here because re-projection invalidates native history. */
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, type ClipboardEvent, type DragEvent, type FocusEvent, type HTMLAttributes, type KeyboardEvent, type Ref } from "react";
-import { mentionName, sourceMentions } from "../source-mentions";
+import { mentionChipClass, mentionName, sourceMentions } from "../source-mentions";
 import { useSourceOpen } from "../source-context";
 
 export interface MentionInputHandle {
@@ -41,7 +41,7 @@ function project(root: HTMLElement, value: string) {
 	for (const mention of sourceMentions(value)) {
 		if (mention.start > offset) nodes.push(document.createTextNode(value.slice(offset, mention.start)));
 		const chip = document.createElement("span");
-		chip.className = "mention-chip";
+		chip.className = mentionChipClass(mention.path);
 		chip.contentEditable = "false";
 		chip.dataset.mention = value.slice(mention.start, mention.end);
 		chip.dataset.path = mention.path;

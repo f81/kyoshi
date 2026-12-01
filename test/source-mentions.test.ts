@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { sourceMentionHref, sourceMentions } from "../web/src/source-mentions.ts";
+import { mentionName, sourceMentionHref, sourceMentions } from "../web/src/source-mentions.ts";
 
 test("completed references retain exact offsets and decode picker JSON filenames", () => {
 	const paths = ["project2/submitted.sas", 'notes/a "quote" \\ b # 50%.md', "notes/[draft] *题目*.md", "notes/😀.md"];
@@ -15,9 +15,16 @@ test("partial, malformed, non-standalone and inaccessible paths stay literal", (
 	for (const text of [
 		'@"project2/submitted.sas', '@"bad\\q.md"', '@""', 'email@"notes.md"', '\\@"notes.md"',
 		'@"/etc/passwd"', '@"../secret.md"', '@"notes/../secret.md"', '@".kyoshi/config.json"',
-		'@"notes/.private/data.md"', '@"C:\\\\notes.md"', '@"line\\nfeed.md"', '@"\\ud800.md"',
+		'@"notes/.private/data.md"', '@"C:\\\\notes.md"', '@"line\\nfeed.md"', '@"\\ud800.md"', '@"/"', '@"notes//"', '@".git/"',
 	]) expect(sourceMentions(text)).toEqual([]);
 	expect(sourceMentions('Ignore @"bad\\q.md", open @"notes/good.md".').map((m) => m.path)).toEqual(["notes/good.md"]);
+});
+
+test("a trailing slash references a folder, labelled by its own name", () => {
+	const [folder] = sourceMentions('Summarize @"lectures/week 1/" please');
+	expect(folder?.path).toBe("lectures/week 1/");
+	expect(mentionName(folder!.path)).toBe("week 1");
+	expect(mentionName("notes/a.md")).toBe("a.md");
 });
 
 test("source links encode literal URL punctuation rather than navigating fragments or queries", () => {
